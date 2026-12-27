@@ -37,6 +37,7 @@ pub fn resolve_ffprobe(paths: &AppPaths) -> Result<PathBuf, String> {
     })
 }
 
+#[allow(dead_code)]
 pub async fn probe_ffmpeg_version(ffmpeg_path: &Path) -> Option<String> {
     let out = ffmpeg_command(ffmpeg_path)
         .arg("-version")
@@ -153,7 +154,7 @@ pub fn should_build_scrub_proxy(
         .map(|p| matches!(p.to_ascii_lowercase().as_str(), "yuv420p" | "yuvj420p"))
         .unwrap_or(false);
     let max_dim = width.max(height);
-    if !is_h264 || !is_8bit_420 || max_dim > 1080 {
+    if !is_h264 || !is_8bit_420 || max_dim > 1920 {
         return true;
     }
     match avg_gop_frames {
@@ -308,7 +309,7 @@ pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Resu
             .as_deref()
             .map(|p| matches!(p.to_ascii_lowercase().as_str(), "yuv420p" | "yuvj420p"))
             .unwrap_or(false)
-        && width.max(height) <= 1080;
+        && width.max(height) <= 1920;
 
     let avg_gop_frames = if maybe_fast_h264 {
         estimate_h264_gop(&ffprobe, path, fps).await

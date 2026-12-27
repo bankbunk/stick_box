@@ -84,6 +84,7 @@ pub fn weight_to_style_name(weight: u16) -> &'static str {
 }
 
 /// Maps legacy GDI/Registry display names like `"Borna Bold"` to exact DirectWrite CSS `(family, weight)` -> `("Borna", 700)`.
+#[allow(dead_code)]
 pub fn resolve_legacy_font_name(legacy: &str, fonts: &[SystemFontInfo]) -> (String, u16) {
     let trimmed = legacy.trim();
     if trimmed.is_empty() {

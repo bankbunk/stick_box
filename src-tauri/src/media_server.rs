@@ -56,6 +56,7 @@ impl MediaServer {
         Ok(server)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn port(&self) -> u16 {
         self.port
     }

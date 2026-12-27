@@ -212,6 +212,7 @@ pub struct ClearCacheResult {
     pub files_removed: u64,
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload {

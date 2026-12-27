@@ -7,6 +7,7 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
+#[allow(dead_code)]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 #[cfg(windows)]
 const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
@@ -22,6 +23,7 @@ pub fn configure_hidden_command(cmd: &mut Command) {
     }
 }
 
+#[allow(dead_code)]
 pub fn configure_hidden_command_low_priority(cmd: &mut Command) {
     #[cfg(windows)]
     {
@@ -33,6 +35,7 @@ pub fn configure_hidden_command_low_priority(cmd: &mut Command) {
     }
 }
 
+#[allow(dead_code)]
 pub fn configure_tokio_hidden_command(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
@@ -44,6 +47,7 @@ pub fn configure_tokio_hidden_command(cmd: &mut tokio::process::Command) {
     }
 }
 
+#[allow(dead_code)]
 pub fn configure_tokio_hidden_command_low_priority(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
@@ -274,6 +278,7 @@ fn expand_env_vars_simple(raw: &str) -> String {
 }
 
 #[cfg(windows)]
+#[allow(dead_code)]
 mod win_ffi {
     use core::ffi::c_void;
 
@@ -378,6 +383,7 @@ mod win_ffi {
 }
 
 /// Ensures every spawned FFmpeg process terminates cleanly if Stick Box exits or crashes.
+#[allow(dead_code)]
 pub struct JobGuard {
     #[cfg(windows)]
     handle: win_ffi::Handle,
@@ -386,6 +392,7 @@ pub struct JobGuard {
 unsafe impl Send for JobGuard {}
 unsafe impl Sync for JobGuard {}
 
+#[allow(dead_code)]
 impl JobGuard {
     pub fn new() -> Self {
         #[cfg(windows)]
@@ -456,6 +463,7 @@ impl Drop for JobGuard {
     }
 }
 
+#[allow(dead_code)]
 pub fn terminate_process(pid: u32) -> bool {
     #[cfg(windows)]
     unsafe {
