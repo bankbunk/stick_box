@@ -8,9 +8,9 @@ use futures_util::StreamExt;
 use semver::Version;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
-use crate::models::{FfmpegUpdateInfo, FfmpegUpdateResult, TaskProgressEvent, UpdateInfo};
+use crate::models::{AppState, FfmpegUpdateInfo, FfmpegUpdateResult, TaskProgressEvent, UpdateInfo};
 use crate::paths::AppPaths;
 use crate::system::inspect_ffmpeg_version;
 use crate::win_native::configure_hidden_command;
@@ -227,6 +227,14 @@ pub async fn install_app_update(app: &AppHandle, paths: &AppPaths) -> Result<(),
 
     emit_progress(app, "app_update", 100.0, "Restarting to apply update…");
 
+    // #15: Save settings & terminate child processes right before launching the updater (NOT before download!)
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(guard) = st.settings.read() {
+            let _ = st.paths.save_settings(&guard);
+        }
+        st.job_guard.terminate_all();
+    }
+
     let mut cmd = Command::new(&updater_exe);
     cmd.args([
         "--apply",
@@ -315,10 +323,14 @@ async fn fetch_latest_ffmpeg_release(
 fn evaluate_ffmpeg_update(paths: &AppPaths, rel: &GhRelease, asset: &GhAsset) -> FfmpegUpdateInfo {
     let local_bin_present = paths.bin_dir().join("ffmpeg.exe").is_file()
         && paths.bin_dir().join("ffprobe.exe").is_file();
-    let installed_version = paths
-        .find_binary("ffmpeg")
-        .as_deref()
-        .and_then(inspect_ffmpeg_version);
+    let installed_version = if local_bin_present {
+        inspect_ffmpeg_version(&paths.bin_dir().join("ffmpeg.exe"))
+    } else {
+        paths
+            .find_binary("ffmpeg")
+            .as_deref()
+            .and_then(inspect_ffmpeg_version)
+    };
     let meta = if local_bin_present {
         read_installed_ffmpeg_meta(paths)
     } else {
@@ -408,6 +420,19 @@ pub async fn update_ffmpeg(
     let check = evaluate_ffmpeg_update(paths, &rel, &asset);
 
     if !force && !check.update_available {
+        // Backfill ffmpeg-release.json if missing in ./bin/ so future checks match digest immediately
+        if paths.bin_dir().is_dir() && !paths.bin_dir().join("ffmpeg-release.json").is_file() {
+            let meta = InstalledFfmpegMeta {
+                asset_id: if asset.id > 0 { Some(asset.id) } else { None },
+                updated_at: Some(asset.updated_at.clone()),
+                digest: asset.digest.clone(),
+                release_name: Some(check.latest_release.clone()),
+                ffmpeg_version: check.installed_version.clone(),
+            };
+            if let Ok(raw) = serde_json::to_string_pretty(&meta) {
+                let _ = fs::write(paths.bin_dir().join("ffmpeg-release.json"), raw);
+            }
+        }
         emit_progress(app, "ffmpeg_update", 100.0, "FFmpeg is already up to date!");
         return Ok(FfmpegUpdateResult {
             updated: false,
@@ -459,7 +484,7 @@ pub async fn update_ffmpeg(
         .await
         .map_err(|e| format!("Extract task error: {e}"))??;
 
-    // Smoke-test extracted ffmpeg for version + libvpx-vp9 + libx264
+    // Smoke-test extracted ffmpeg + ffprobe for version + libvpx-vp9 + libx264
     emit_progress(
         app,
         "ffmpeg_update",
@@ -467,6 +492,10 @@ pub async fn update_ffmpeg(
         "Verifying libvpx-vp9 & libx264 encoders…",
     );
     let test_ff = bin_new.join("ffmpeg.exe");
+    let test_fp = bin_new.join("ffprobe.exe");
+    if !test_fp.is_file() {
+        return Err("Downloaded FFmpeg archive is missing ffprobe.exe.".into());
+    }
     let ver_short = inspect_ffmpeg_version(&test_ff)
         .ok_or_else(|| "Downloaded ffmpeg.exe failed -version smoke test.".to_string())?;
 

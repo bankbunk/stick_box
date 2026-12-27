@@ -1,4 +1,4 @@
-import { clamp, resolveTextDirection } from './format';
+import { clamp, isMultiVideoLayers, resolveTextDirection } from './format';
 import {
   CANVAS_SIZE,
   type CanvasBgState,
@@ -13,6 +13,7 @@ import {
 } from '../types';
 
 export type VideoDrawSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
+export type VideoSourceMap = Map<string, VideoDrawSource> | Record<string, VideoDrawSource>;
 
 export interface LayerBounds {
   cx: number;
@@ -44,7 +45,10 @@ export interface CompositeRenderOptions {
   layers: Layer[];
   /** Clip-relative time in seconds [0..durationSec], or null to ignore layer timing */
   clipTimeSec: number | null;
+  /** Primary video draw source (backward-compatible single-video fallback) */
   videoSource: VideoDrawSource;
+  /** Optional per-VideoLayer.id draw source map for multi-video sequential & PiP playback */
+  videoSources?: VideoSourceMap;
   imageCache: ImageCache;
   /** Optional transient hover font preview on a specific text layer */
   previewFontLayerId?: string | null;
@@ -163,13 +167,38 @@ export async function preloadLayerImages(
   await Promise.all(Array.from(urls, (url) => imageCache.ensureLoaded(url)));
 }
 
-export function isLayerActiveAtTime(layer: Layer, clipTimeSec: number | null): boolean {
+export function isLayerActiveAtTime(
+  layer: Layer,
+  clipTimeSec: number | null,
+): boolean {
   if (!layer.visible) return false;
-  if (layer.type === 'video' || clipTimeSec === null) return true;
+  if (clipTimeSec === null) return true;
   const eps = 1e-4;
   return clipTimeSec >= layer.startSec - eps && clipTimeSec <= layer.endSec + eps;
 }
 
+export function resolveVideoSourceForLayer(
+  layerId: string,
+  videoSources: VideoSourceMap | undefined,
+  fallbackSource: VideoDrawSource,
+): VideoDrawSource {
+  if (videoSources) {
+    if (videoSources instanceof Map) {
+      if (videoSources.has(layerId)) return videoSources.get(layerId) ?? null;
+    } else if (layerId in videoSources) {
+      return videoSources[layerId] ?? null;
+    }
+  }
+  return fallbackSource;
+}
+
+/**
+ * Returns sticker-relative clip time in seconds.
+ * - Multi-video mode: playheadSec is ALREADY sticker-relative [0..durationSec].
+ * - Single-video mode: returns UNCLAMPED `(playhead - inSec) / speed` so scrubbing
+ *   outside `[inSec, outSec]` cleanly hides overlays outside the trim range (#21.1).
+ * - Video-less transparent canvas: returns playheadSec directly.
+ */
 export function getClipTimeSec(
   state: ProjectPreviewInput,
   overridePlayheadSec?: number,
@@ -178,12 +207,11 @@ export function getClipTimeSec(
     overridePlayheadSec !== undefined && Number.isFinite(overridePlayheadSec)
       ? overridePlayheadSec
       : state.timeline.playheadSec;
-  if (!state.activeVideoId) {
-    return clamp(playhead, 0, Math.max(0.05, state.timeline.durationSec));
+  if (!state.activeVideoId || isMultiVideoLayers(state.layers)) {
+    return playhead;
   }
   const speed = Math.max(0.05, state.timeline.speed || 1);
-  const rel = (playhead - state.timeline.inSec) / speed;
-  return clamp(rel, 0, Math.max(0.05, state.timeline.durationSec));
+  return (playhead - state.timeline.inSec) / speed;
 }
 
 export function getSourceDimensions(source: VideoDrawSource): { w: number; h: number } | null {
@@ -966,6 +994,21 @@ export function drawFreehandLayer(ctx: CanvasRenderingContext2D, layer: Freehand
   ctx.restore();
 }
 
+// Cached scratch canvas for clipped shadowed images (#23: avoids per-frame canvas allocation at 60fps)
+let imageShadowScratchCanvas: HTMLCanvasElement | null = null;
+
+function getImageShadowScratchCanvas(w: number, h: number): HTMLCanvasElement | null {
+  if (typeof document === 'undefined') return null;
+  if (!imageShadowScratchCanvas) {
+    imageShadowScratchCanvas = document.createElement('canvas');
+  }
+  if (imageShadowScratchCanvas.width !== w || imageShadowScratchCanvas.height !== h) {
+    imageShadowScratchCanvas.width = w;
+    imageShadowScratchCanvas.height = h;
+  }
+  return imageShadowScratchCanvas;
+}
+
 export function drawImageLayer(
   ctx: CanvasRenderingContext2D,
   layer: ImageLayer,
@@ -1004,15 +1047,14 @@ export function drawImageLayer(
 
   const hasClip = layer.circleCrop || layer.cornerRadius > 0;
 
-  // H8: Real visible silhouette drop shadow (also respects circleCrop / cornerRadius via offscreen buffer)
+  // H8 + #23: Real visible silhouette drop shadow using reusable scratch canvas (zero 60fps allocation!)
   if (layer.shadowEnabled && hasClip) {
     const offW = Math.max(1, Math.ceil(w));
     const offH = Math.max(1, Math.ceil(h));
-    const off = document.createElement('canvas');
-    off.width = offW;
-    off.height = offH;
-    const offCtx = off.getContext('2d');
-    if (offCtx) {
+    const off = getImageShadowScratchCanvas(offW, offH);
+    const offCtx = off?.getContext('2d') ?? null;
+    if (off && offCtx) {
+      offCtx.clearRect(0, 0, offW, offH);
       offCtx.save();
       if (layer.circleCrop) {
         offCtx.beginPath();
@@ -1095,7 +1137,8 @@ export function renderCompositeFrame(
 
     if (layer.type === 'video') {
       if (opts.renderVideo !== false) {
-        drawVideoLayer(ctx, layer, opts.videoSource);
+        const src = resolveVideoSourceForLayer(layer.id, opts.videoSources, opts.videoSource);
+        drawVideoLayer(ctx, layer, src);
       }
       continue;
     }
@@ -1141,12 +1184,12 @@ function canvasToRawPngBase64(canvas: HTMLCanvasElement): string {
 
 /**
  * Renders visible non-video layers into minimal 512x512 RGBA PNGs for FFmpeg compositing.
- * Groups contiguous z-order runs sharing identical (startSec, endSec, behindVideo) spans so:
- *  - When all overlays sit above video and span [0, durationSec], produces exactly 1 PNG.
- *  - Layers placed below the visible VideoLayer emit `behindVideo: true` (C6) so FFmpeg
- *    composites `[bg] -> underlays -> [vid_ready] -> overlays` matching live preview 1:1!
- *  - When overlays have staggered In/Out timing, preserves exact bottom-to-top z-order!
- *  - Works identically for pure-transparent video-less stickers.
+ * Groups contiguous z-order runs (never merging across a visible VideoLayer!) sharing identical
+ * (startSec, endSec) spans so:
+ *  - Each run carries exact `zOrder` matching the index in `layers[]` (relative to every VideoLayer!)
+ *  - Also preserves `behindVideo` for full single-video backward compatibility
+ *  - When all overlays sit in one contiguous z-run and span [0, durationSec], produces exactly 1 PNG
+ *  - Works identically for multi-video sequential / PiP / pure-transparent video-less stickers.
  */
 export async function renderTimedOverlayPngs(
   layers: Layer[],
@@ -1154,57 +1197,56 @@ export async function renderTimedOverlayPngs(
   imageCache: ImageCache,
 ): Promise<ExportOverlaySpec[]> {
   const safeDur = Math.max(0.1, durationSec);
-  const videoIndex = layers.findIndex((l) => l.type === 'video' && l.visible);
-
-  interface TaggedOverlay {
-    layer: Layer;
-    behindVideo: boolean;
-  }
-
-  const visibleOverlays: TaggedOverlay[] = [];
-  for (let i = 0; i < layers.length; i++) {
-    const layer = layers[i];
-    if (layer.type !== 'video' && layer.visible) {
-      visibleOverlays.push({
-        layer,
-        behindVideo: videoIndex >= 0 && i < videoIndex,
-      });
-    }
-  }
-  if (visibleOverlays.length === 0) return [];
-
-  await preloadLayerImages(
-    visibleOverlays.map((o) => o.layer),
-    imageCache,
-  );
+  const firstVideoIndex = layers.findIndex((l) => l.type === 'video' && l.visible);
 
   interface OverlayRun {
     startSec: number;
     endSec: number;
     behindVideo: boolean;
+    zOrder: number;
     layers: Layer[];
   }
 
   const runs: OverlayRun[] = [];
-  for (const item of visibleOverlays) {
-    const startSec = Number(clamp(item.layer.startSec, 0, safeDur).toFixed(3));
-    const endSec = Number(clamp(item.layer.endSec, startSec, safeDur).toFixed(3));
+  const allVisibleOverlays: Layer[] = [];
+  let canMergeWithPrev = false;
+
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    if (!layer.visible) continue;
+
+    if (layer.type === 'video') {
+      // A visible VideoLayer splits overlay runs so z-order relative to every video is 100% exact
+      canMergeWithPrev = false;
+      continue;
+    }
+
+    const startSec = Number(clamp(layer.startSec, 0, safeDur).toFixed(3));
+    const endSec = Number(clamp(layer.endSec, startSec, safeDur).toFixed(3));
     if (endSec - startSec < 0.005) continue;
 
+    allVisibleOverlays.push(layer);
+    const behindVideo = firstVideoIndex >= 0 && i < firstVideoIndex;
     const prev = runs[runs.length - 1];
+
     if (
+      canMergeWithPrev &&
       prev &&
-      prev.behindVideo === item.behindVideo &&
+      prev.behindVideo === behindVideo &&
       Math.abs(prev.startSec - startSec) < 0.002 &&
       Math.abs(prev.endSec - endSec) < 0.002
     ) {
-      prev.layers.push(item.layer);
+      prev.layers.push(layer);
+      prev.zOrder = i;
     } else {
-      runs.push({ startSec, endSec, behindVideo: item.behindVideo, layers: [item.layer] });
+      runs.push({ startSec, endSec, behindVideo, zOrder: i, layers: [layer] });
     }
+    canMergeWithPrev = true;
   }
 
   if (runs.length === 0) return [];
+
+  await preloadLayerImages(allVisibleOverlays, imageCache);
 
   const offscreen = document.createElement('canvas');
   offscreen.width = CANVAS_SIZE;
@@ -1237,6 +1279,7 @@ export async function renderTimedOverlayPngs(
       startSec: run.startSec,
       endSec: run.endSec,
       behindVideo: run.behindVideo,
+      zOrder: run.zOrder,
     });
   }
 
@@ -1251,6 +1294,7 @@ export async function renderProjectPreviewPng(
   state: ProjectPreviewInput,
   videoEl: VideoDrawSource,
   imageCache: ImageCache,
+  videoSources?: VideoSourceMap,
 ): Promise<string> {
   await preloadLayerImages(state.layers, imageCache);
 
@@ -1260,12 +1304,14 @@ export async function renderProjectPreviewPng(
   const fullCtx = fullCanvas.getContext('2d');
   if (!fullCtx) return '';
 
-  const clipTimeSec = getClipTimeSec(state);
+  const rawClipTime = getClipTimeSec(state);
+  const clipTimeSec = clamp(rawClipTime, 0, Math.max(0.05, state.timeline.durationSec));
   renderCompositeFrame(fullCtx, {
     canvasBg: state.canvasBg,
     layers: state.layers,
     clipTimeSec,
     videoSource: videoEl,
+    videoSources,
     imageCache,
     renderBg: true,
     renderVideo: true,

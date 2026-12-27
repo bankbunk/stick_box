@@ -396,11 +396,17 @@ where
         }
         let mime = mime_for_path(&asset_path);
         let reg_id = format!("prj_{}_{}", id, sanitize_file_segment(&aref.asset_id, "a"));
-        let src_url = register_asset(&reg_id, asset_path.clone(), mime);
         let size_bytes = fs::metadata(&asset_path)
             .map(|m| m.len())
             .unwrap_or(aref.size_bytes);
         let mtime_ms = file_mtime_ms(&asset_path);
+        let base_src_url = register_asset(&reg_id, asset_path.clone(), mime);
+        // #19: Cache-bust project asset URLs with mtime so MediaServer's max-age=3600 never serves stale replaced assets
+        let src_url = if base_src_url.is_empty() {
+            String::new()
+        } else {
+            format!("{base_src_url}?v={mtime_ms}")
+        };
         let cache_key = crate::proxy::media_cache_key(&asset_path, size_bytes, mtime_ms);
 
         // H7: Re-attach cached video poster/proxy if present on disk
@@ -420,14 +426,17 @@ where
         };
 
         let needs_proxy = if aref.kind == MediaKind::Video {
-            crate::ffmpeg::should_build_scrub_proxy(
-                aref.codec.as_deref(),
-                aref.pix_fmt.as_deref(),
-                aref.width,
-                aref.height,
-                None,
-                aref.has_alpha,
-            )
+            aref.needs_proxy.unwrap_or_else(|| {
+                crate::ffmpeg::should_build_scrub_proxy(
+                    aref.codec.as_deref(),
+                    aref.pix_fmt.as_deref(),
+                    aref.width,
+                    aref.height,
+                    None,
+                    aref.has_alpha,
+                    false,
+                )
+            })
         } else {
             false
         };
@@ -436,12 +445,17 @@ where
             if !needs_proxy {
                 Some(src_url.clone())
             } else {
-                let cached_proxy = paths.proxies_dir().join(format!("{cache_key}.mp4"));
+                let (proxy_ext, proxy_mime) = if aref.has_alpha {
+                    ("webm", "video/webm")
+                } else {
+                    ("mp4", "video/mp4")
+                };
+                let cached_proxy = paths.proxies_dir().join(format!("{cache_key}.{proxy_ext}"));
                 if cached_proxy.is_file() {
                     Some(register_asset(
                         &format!("{reg_id}_proxy"),
                         cached_proxy,
-                        "video/mp4",
+                        proxy_mime,
                     ))
                 } else {
                     None

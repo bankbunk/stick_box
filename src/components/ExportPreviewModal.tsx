@@ -1,5 +1,5 @@
 import { useId, useRef, useState } from 'react';
-import { CheckCircle2, Copy, ExternalLink, FolderOpen, X } from 'lucide-react';
+import { AlertTriangle, CheckCircle2, Copy, ExternalLink, FolderOpen, X } from 'lucide-react';
 import { bridge } from '../lib/bridge';
 import { formatKiB } from '../lib/format';
 import { useEditor } from '../lib/store';
@@ -140,6 +140,27 @@ export function ExportPreviewModal() {
             </div>
           </div>
 
+          {!withinLimit && (
+            <div
+              className="export-warn"
+              role="alert"
+              style={{
+                borderColor: 'var(--accent)',
+                background: 'var(--accent-soft)',
+                color: 'var(--accent)',
+                display: 'flex',
+                alignItems: 'center',
+                gap: 7,
+              }}
+            >
+              <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+              <span>
+                Exceeds Telegram&apos;s 256 KiB limit ({formatKiB(sizeBytes)}). Shorten duration or
+                enable Auto-Fit to fit under 256 KiB.
+              </span>
+            </div>
+          )}
+
           {result?.patchedDurationMs != null && (
             <div className="badge warn" style={{ width: '100%', justifyContent: 'center' }}>
               Long Sticker Patch Applied: Matroska Duration set to {result.patchedDurationMs}ms
@@ -177,7 +198,11 @@ export function ExportPreviewModal() {
               <button
                 type="button"
                 className="btn btn-sm btn-ink"
-                onClick={() => bridge.revealPath(result.outputPath!)}
+                onClick={() => {
+                  bridge
+                    .revealPath(result.outputPath!)
+                    .catch((e) => pushToast(`Could not open folder: ${String(e)}`, 'err'));
+                }}
               >
                 <FolderOpen size={13} />
                 <span>Reveal in Explorer</span>
@@ -185,7 +210,11 @@ export function ExportPreviewModal() {
               <button
                 type="button"
                 className="btn btn-sm btn-soft"
-                onClick={() => bridge.openFile(result.outputPath!)}
+                onClick={() => {
+                  bridge
+                    .openFile(result.outputPath!)
+                    .catch((e) => pushToast(`Could not open file: ${String(e)}`, 'err'));
+                }}
               >
                 <ExternalLink size={13} />
                 <span>Open File</span>

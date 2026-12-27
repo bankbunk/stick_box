@@ -39,6 +39,10 @@ pub fn adaptive_proxy_gop_crf(duration_sec: f64) -> (u32, u8) {
 }
 
 pub fn dense_filmstrip_count(duration_sec: f64) -> u32 {
+    if duration_sec < 0.5 {
+        let raw = (duration_sec * 16.0).ceil() as i64;
+        return raw.clamp(4, 12) as u32;
+    }
     let raw = (duration_sec / 2.0).ceil() as i64;
     raw.clamp(12, 40) as u32
 }
@@ -182,12 +186,12 @@ async fn build_dense_filmstrip(
     if let Some(parent) = dst.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
-    let dur = duration_sec.max(0.5);
+    // #22: Support sub-second clips cleanly + tpad clone prevents trailing black padding tiles
+    let dur = duration_sec.max(0.05);
     let count = dense_filmstrip_count(dur);
-    // Slightly nudge fps rate up by +0.5% so rounding never falls 1 frame short of `tile={count}x1`
     let fps_rate = (count as f64 * 1.005) / dur;
     let vf = format!(
-        "fps={fps_rate:.5},scale=-2:96:flags=fast_bilinear,tile={count}x1:padding=0"
+        "fps={fps_rate:.5},tpad=stop_mode=clone:stop_duration=0.25,scale=-2:96:flags=fast_bilinear,tile={count}x1:padding=0"
     );
     let tmp_dst = unique_tmp_path(dst, "jpg");
     let mut cmd = ffmpeg_command_low_priority(ffmpeg);
@@ -236,6 +240,7 @@ async fn build_scrub_proxy(
     dst: &Path,
     asset_id: &str,
     duration_sec: f64,
+    has_alpha: bool,
     job_guard: &Arc<JobGuard>,
 ) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
@@ -243,20 +248,45 @@ async fn build_scrub_proxy(
     }
 
     let (gop, crf) = adaptive_proxy_gop_crf(duration_sec);
-    let tmp_dst = unique_tmp_path(dst, "mp4");
+    let tmp_dst = unique_tmp_path(dst, if has_alpha { "webm" } else { "mp4" });
 
+    // #6: Normalize non-square SAR and enforce strictly even dimensions so odd-sized sources never fail libx264/VP9
     let scale_filter =
-        "scale='if(gte(iw,ih),min(720,iw),-2)':'if(gte(iw,ih),-2,min(720,ih))':flags=bilinear,setsar=1";
+        "scale='trunc(iw*sar/2)*2:ih',setsar=1,scale='if(gte(iw,ih),trunc(min(720,iw)/2)*2,-2)':'if(gte(iw,ih),-2,trunc(min(720,ih)/2)*2)':flags=bilinear";
 
     let mut cmd = ffmpeg_command_low_priority(ffmpeg);
-    cmd.args(["-y", "-i"])
-        .arg(src)
-        .args([
-            "-an",
-            "-sn",
-            "-dn",
-            "-vf",
-            scale_filter,
+    cmd.args(["-y", "-i"]).arg(src).args([
+        "-an",
+        "-sn",
+        "-dn",
+        "-vf",
+        scale_filter,
+    ]);
+
+    if has_alpha {
+        // #6: Fast short-GOP transparent VP9 WebM scrub proxy preserves alpha for animated GIFs / duration-patched alpha WebMs
+        cmd.args([
+            "-c:v",
+            "libvpx-vp9",
+            "-b:v",
+            "0",
+            "-crf",
+            "28",
+            "-cpu-used",
+            "5",
+            "-row-mt",
+            "1",
+            "-g",
+            &gop.max(5).to_string(),
+            "-auto-alt-ref",
+            "0",
+            "-pix_fmt",
+            "yuva420p",
+            "-f",
+            "webm",
+        ]);
+    } else {
+        cmd.args([
             "-c:v",
             "libx264",
             "-preset",
@@ -279,10 +309,10 @@ async fn build_scrub_proxy(
             "+faststart",
             "-f",
             "mp4",
-            "-progress",
-            "pipe:1",
-            "-nostats",
-        ])
+        ]);
+    }
+
+    cmd.args(["-progress", "pipe:1", "-nostats"])
         .arg(&tmp_dst)
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -326,6 +356,7 @@ async fn build_scrub_proxy(
                                 pct,
                                 proxy_url: None,
                                 filmstrip: None,
+                                thumb_url: None,
                                 error: None,
                             },
                         );
@@ -385,18 +416,36 @@ pub async fn prepare_video_playback(
             status: "ready".to_string(),
             proxy_url: Some(asset.src_url),
             filmstrip: None,
+            thumb_url: asset.thumb_url,
         });
     }
 
     let src_path = PathBuf::from(&asset.path);
-    let duration_sec = asset.duration_sec.unwrap_or(3.0).max(0.1);
+    let duration_sec = asset.duration_sec.unwrap_or(3.0).max(0.05);
     let cache_key = media_cache_key(&src_path, asset.size_bytes, asset.mtime_ms);
-    let proxy_path = state.paths.proxies_dir().join(format!("{cache_key}.mp4"));
+    let proxy_ext = if asset.has_alpha { "webm" } else { "mp4" };
+    let proxy_mime = if asset.has_alpha { "video/webm" } else { "video/mp4" };
+    let proxy_path = state.paths.proxies_dir().join(format!("{cache_key}.{proxy_ext}"));
     let strip_path = state.paths.thumbs_dir().join(format!("{cache_key}_strip.jpg"));
     let fast_strip_path = state.paths.thumbs_dir().join(format!("{cache_key}_fast.jpg"));
+    let poster_path = state.paths.thumbs_dir().join(format!("{cache_key}_poster.jpg"));
 
     let have_proxy = !asset.needs_proxy || proxy_path.is_file();
     let have_strip = strip_path.is_file();
+    let have_poster = asset.thumb_url.is_some() || poster_path.is_file();
+
+    let warm_thumb_url = asset.thumb_url.clone().or_else(|| {
+        if poster_path.is_file() {
+            let tid = format!("{asset_id}_thumb");
+            Some(
+                state
+                    .media_server
+                    .register_file(&tid, poster_path.clone(), "image/jpeg"),
+            )
+        } else {
+            None
+        }
+    });
 
     let warm_proxy_url = if !asset.needs_proxy {
         Some(asset.src_url.clone())
@@ -405,7 +454,7 @@ pub async fn prepare_video_playback(
         Some(
             state
                 .media_server
-                .register_file(&pid, proxy_path.clone(), "video/mp4"),
+                .register_file(&pid, proxy_path.clone(), proxy_mime),
         )
     } else {
         None
@@ -433,10 +482,13 @@ pub async fn prepare_video_playback(
         None
     };
 
-    if have_proxy && have_strip {
+    if have_proxy && have_strip && have_poster {
         if let Ok(mut map) = state.assets.write() {
             if let Some(a) = map.get_mut(&asset_id) {
                 a.proxy_url = warm_proxy_url.clone();
+                if a.thumb_url.is_none() {
+                    a.thumb_url = warm_thumb_url.clone();
+                }
             }
         }
         return Ok(PreparePlaybackAck {
@@ -444,6 +496,7 @@ pub async fn prepare_video_playback(
             status: "ready".to_string(),
             proxy_url: warm_proxy_url,
             filmstrip: warm_strip,
+            thumb_url: warm_thumb_url,
         });
     }
 
@@ -456,6 +509,7 @@ pub async fn prepare_video_playback(
                     status: "building".to_string(),
                     proxy_url: warm_proxy_url,
                     filmstrip: warm_strip,
+                    thumb_url: warm_thumb_url,
                 });
             }
         }
@@ -475,10 +529,12 @@ pub async fn prepare_video_playback(
         .map(|s| s.max_proxy_age_days)
         .unwrap_or(14);
     let needs_proxy = asset.needs_proxy;
+    let has_alpha = asset.has_alpha;
     let src_url = asset.src_url.clone();
     let aid_bg = asset_id.clone();
     let app_bg = app.clone();
     let warm_proxy_url_bg = warm_proxy_url.clone();
+    let mut current_thumb_url = warm_thumb_url.clone();
     let key_bg = cache_key.clone();
 
     tokio::spawn(async move {
@@ -509,11 +565,32 @@ pub async fn prepare_video_playback(
                     pct: 0.0,
                     proxy_url: None,
                     filmstrip: None,
+                    thumb_url: None,
                     error: Some("FFmpeg binary not found".to_string()),
                 },
             );
             return;
         };
+
+        // #19: Regenerate missing video poster thumbnail (e.g. for freshly loaded portable projects)
+        if !poster_path.is_file() {
+            let seek_t = (duration_sec * 0.1).min(1.0);
+            if extract_single_thumbnail(&ffmpeg, &src_path, &poster_path, seek_t, 240, Some(&job_guard))
+                .await
+                .is_ok()
+            {
+                let tid = format!("{aid_bg}_thumb");
+                let turl = media_server.register_file(&tid, poster_path.clone(), "image/jpeg");
+                current_thumb_url = Some(turl.clone());
+                if let Some(st) = app_bg.try_state::<AppState>() {
+                    if let Ok(mut map) = st.assets.write() {
+                        if let Some(a) = map.get_mut(&aid_bg) {
+                            a.thumb_url = Some(turl);
+                        }
+                    }
+                }
+            }
+        }
 
         // Stage 1: Instant keyframe filmstrip (~135ms) while proxy builds
         if !strip_path.is_file() {
@@ -538,13 +615,14 @@ pub async fn prepare_video_playback(
                         pct: 10.0,
                         proxy_url: warm_proxy_url_bg.clone(),
                         filmstrip: Some(info),
+                        thumb_url: current_thumb_url.clone(),
                         error: None,
                     },
                 );
             }
         }
 
-        // Stage 2: Adaptive H.264 scrub proxy
+        // Stage 2: Adaptive scrub proxy (H.264 MP4 or transparent VP9 WebM for alpha GIFs/WebMs)
         let final_video_path = if needs_proxy {
             if !proxy_path.is_file() {
                 if let Err(err) = build_scrub_proxy(
@@ -554,6 +632,7 @@ pub async fn prepare_video_playback(
                     &proxy_path,
                     &aid_bg,
                     duration_sec,
+                    has_alpha,
                     &job_guard,
                 )
                 .await
@@ -566,6 +645,7 @@ pub async fn prepare_video_playback(
                             pct: 0.0,
                             proxy_url: Some(src_url),
                             filmstrip: None,
+                            thumb_url: current_thumb_url.clone(),
                             error: Some(err),
                         },
                     );
@@ -579,7 +659,7 @@ pub async fn prepare_video_playback(
 
         let final_proxy_url = if needs_proxy {
             let pid = format!("{aid_bg}_proxy");
-            media_server.register_file(&pid, final_video_path.clone(), "video/mp4")
+            media_server.register_file(&pid, final_video_path.clone(), proxy_mime)
         } else {
             src_url
         };
@@ -600,6 +680,7 @@ pub async fn prepare_video_playback(
                 pct: 90.0,
                 proxy_url: Some(final_proxy_url.clone()),
                 filmstrip: None,
+                thumb_url: current_thumb_url.clone(),
                 error: None,
             },
         );
@@ -649,6 +730,7 @@ pub async fn prepare_video_playback(
                 pct: 100.0,
                 proxy_url: Some(final_proxy_url),
                 filmstrip: final_strip,
+                thumb_url: current_thumb_url,
                 error: None,
             },
         );
@@ -664,6 +746,7 @@ pub async fn prepare_video_playback(
         status: "building".to_string(),
         proxy_url: warm_proxy_url,
         filmstrip: warm_strip,
+        thumb_url: warm_thumb_url,
     })
 }
 
@@ -682,7 +765,8 @@ pub async fn extract_exact_frame(
     let ffmpeg = resolve_ffmpeg(&state.paths)?;
     let src_path = PathBuf::from(&asset.path);
     let cache_key = media_cache_key(&src_path, asset.size_bytes, asset.mtime_ms);
-    let proxy_path = state.paths.proxies_dir().join(format!("{cache_key}.mp4"));
+    let proxy_ext = if asset.has_alpha { "webm" } else { "mp4" };
+    let proxy_path = state.paths.proxies_dir().join(format!("{cache_key}.{proxy_ext}"));
     let input = if proxy_path.is_file() {
         proxy_path
     } else {

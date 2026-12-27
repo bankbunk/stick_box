@@ -3,12 +3,16 @@ import {
   useMemo,
   useRef,
   useState,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
 } from 'react';
 import {
   ArrowRight,
   Badge,
+  ChevronLeft,
+  ChevronRight,
   Circle,
+  ClipboardPaste,
   Copy,
   Eye,
   EyeOff,
@@ -16,14 +20,17 @@ import {
   GripVertical,
   Image as ImageIcon,
   Lock,
+  Maximize2,
   Minus,
   PenTool,
+  Scissors,
   Square,
   Star,
   Trash2,
   Type,
   Unlock,
 } from 'lucide-react';
+import { clamp, isMultiVideoLayers } from '../lib/format';
 import { useEditor } from '../lib/store';
 import type { Layer } from '../types';
 
@@ -33,6 +40,7 @@ const LAYERS_STYLES = `
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-panel, #E8E4D9);
   color: var(--ink, #2D2D2D);
   user-select: none;
@@ -96,6 +104,7 @@ const LAYERS_STYLES = `
 }
 .sb-lyr-list {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
   padding: 6px 7px;
   display: flex;
@@ -111,8 +120,8 @@ const LAYERS_STYLES = `
   display: flex;
   align-items: center;
   gap: 5px;
-  height: 32px;
-  padding: 0 5px 0 3px;
+  min-height: 32px;
+  padding: 2px 5px 2px 3px;
   border: 1.5px solid transparent;
   border-radius: 4px;
   background: var(--bg-paper, #F3F0E8);
@@ -177,6 +186,7 @@ const LAYERS_STYLES = `
   min-width: 0;
   display: flex;
   flex-direction: column;
+  gap: 1px;
 }
 .sb-lyr-name {
   font-size: 11.5px;
@@ -190,7 +200,10 @@ const LAYERS_STYLES = `
   font-family: var(--font-mono, monospace);
   font-size: 9.5px;
   color: var(--ink-muted, #635F56);
-  line-height: 1;
+  line-height: 1.1;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 .sb-lyr-rename-input {
   width: 100%;
@@ -304,7 +317,6 @@ function LayerTypeIcon({ layer }: { layer: Layer }) {
   if (layer.type === 'freehand') return <PenTool size={12} />;
   if (layer.type === 'image') return <ImageIcon size={12} />;
   if (layer.type === 'video') return <Film size={12} />;
-  // Shape layer sub-icons
   switch (layer.shape) {
     case 'ellipse':
       return <Circle size={12} />;
@@ -331,13 +343,26 @@ export function LayersPanel() {
     updateLayer,
     duplicateLayer,
     deleteLayer,
+    splitLayerAtPlayhead,
+    copySelectedLayer,
+    pasteLayerSmart,
+    setTimeline,
+    setInSec,
+    setDurationSec,
     reorderLayers,
     selectLayer,
     setTool,
     setCanvasBg,
   } = useEditor();
 
-  const { layers, selectedLayerId, canvasBg, timeline } = state;
+  const { layers, selectedLayerId, canvasBg, timeline, copiedLayer, activeVideoId, mediaBin, exportConfig } = state;
+
+  const isMultiVideo = isMultiVideoLayers(layers);
+  const activeVideoAsset = useMemo(
+    () => mediaBin.find((a) => a.id === activeVideoId) ?? null,
+    [mediaBin, activeVideoId],
+  );
+  const maxStickerDur = exportConfig.longStickerMode ? 60.0 : 3.0;
 
   // Render top = frontmost (reverse of bottom-to-top state.layers array)
   const displayLayers = useMemo(() => [...layers].reverse(), [layers]);
@@ -345,9 +370,32 @@ export function LayersPanel() {
   // Inline rename state
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; layerId: string } | null>(null);
+
+  const relPlayheadSec = clamp(
+    activeVideoId && !isMultiVideo
+      ? (timeline.playheadSec - timeline.inSec) / Math.max(0.25, timeline.speed)
+      : timeline.playheadSec,
+    0,
+    timeline.durationSec,
+  );
+
+  // Dismiss context menu on click-away or Escape
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onDown = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
 
   // H15: pickAndImportMedia returns Promise<MediaAsset[]>, so add every returned image directly
-  // (works cleanly for already-imported images and multi-select with zero race timeouts).
   const handleAddImageClick = async () => {
     const added = await pickAndImportMedia('image');
     for (const asset of added) {
@@ -456,6 +504,23 @@ export function LayersPanel() {
     setEditingId(null);
   };
 
+  const openLayerContextMenu = (e: ReactMouseEvent<HTMLElement>, layer: Layer) => {
+    e.preventDefault();
+    e.stopPropagation();
+    selectLayer(layer.id);
+    const menuW = 212;
+    const menuH = 290;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), layerId: layer.id });
+  };
+
+  const ctxLayer = ctxMenu ? layers.find((l) => l.id === ctxMenu.layerId) ?? null : null;
+  const ctxCanSplit =
+    ctxLayer !== null &&
+    relPlayheadSec > ctxLayer.startSec + 0.05 &&
+    relPlayheadSec < ctxLayer.endSec - 0.05;
+
   return (
     <section className="layers-panel sb-lyr" aria-label="Layers Panel">
       <style>{LAYERS_STYLES}</style>
@@ -513,9 +578,10 @@ export function LayersPanel() {
           displayLayers.map((layer, displayIdx) => {
             const isSelected = layer.id === selectedLayerId;
             const isDragging = dragFromDisplayIdx === displayIdx;
-            const hasCustomTiming =
-              layer.type !== 'video' &&
-              (layer.startSec > 0.02 || layer.endSec < timeline.durationSec - 0.02);
+            const showTimingBadge =
+              layer.type === 'video'
+                ? isMultiVideo || layer.startSec > 0.02 || layer.endSec < timeline.durationSec - 0.02
+                : layer.startSec > 0.02 || layer.endSec < timeline.durationSec - 0.02;
 
             return (
               <div
@@ -530,6 +596,7 @@ export function LayersPanel() {
                   isDragging ? ' dragging' : ''
                 }${!layer.visible ? ' hidden-layer' : ''}`}
                 onClick={() => selectLayer(layer.id)}
+                onContextMenu={(e) => openLayerContextMenu(e, layer)}
                 onDoubleClick={() => {
                   setEditingId(layer.id);
                   setEditDraft(layer.name);
@@ -571,11 +638,12 @@ export function LayersPanel() {
                     />
                   ) : (
                     <>
-                      <span className="sb-lyr-name" title={`${layer.name} (double-click to rename)`}>
+                      <span className="sb-lyr-name" title={`${layer.name} (double-click to rename, right-click for menu)`}>
                         <bdi>{layer.name}</bdi>
                       </span>
-                      {hasCustomTiming && (
+                      {showTimingBadge && (
                         <span className="sb-lyr-sub">
+                          {layer.type === 'video' ? 'Clip · ' : ''}
                           {layer.startSec.toFixed(1)}s–{layer.endSec.toFixed(1)}s
                         </span>
                       )}
@@ -607,8 +675,7 @@ export function LayersPanel() {
                   <button
                     type="button"
                     className="sb-lyr-act"
-                    disabled={layer.type === 'video'}
-                    title={layer.type === 'video' ? 'Single video track' : 'Duplicate layer'}
+                    title="Duplicate layer (Ctrl+D)"
                     aria-label="Duplicate layer"
                     onClick={() => duplicateLayer(layer.id)}
                   >
@@ -618,9 +685,12 @@ export function LayersPanel() {
                   <button
                     type="button"
                     className="sb-lyr-act del"
-                    title="Delete layer"
+                    disabled={layer.locked}
+                    title={layer.locked ? 'Unlock layer to delete' : 'Delete layer'}
                     aria-label="Delete layer"
-                    onClick={() => deleteLayer(layer.id)}
+                    onClick={() => {
+                      if (!layer.locked) deleteLayer(layer.id);
+                    }}
                   >
                     <Trash2 size={12} />
                   </button>
@@ -676,6 +746,203 @@ export function LayersPanel() {
           {canvasBg.mode === 'transparent' ? 'Alpha' : 'Solid'}
         </button>
       </div>
+
+      {/* Right-Click Layer Context Menu (shared styling with TimelineDock) */}
+      {ctxMenu && ctxLayer && (
+        <div
+          className="sb-ctx-menu"
+          role="menu"
+          style={{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              copySelectedLayer(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Copy size={12} /> Copy
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+C</span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={!copiedLayer}
+            onClick={() => {
+              pasteLayerSmart();
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <ClipboardPaste size={12} /> Paste Next on Track
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+V</span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              duplicateLayer(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Copy size={12} /> Duplicate
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+D</span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={!ctxCanSplit || ctxLayer.locked}
+            onClick={() => {
+              splitLayerAtPlayhead(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Scissors size={12} /> Split at Playhead
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+B</span>
+          </button>
+
+          <div className="sb-ctx-sep" />
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={
+              ctxLayer.locked ||
+              (ctxLayer.type === 'video' && !isMultiVideo
+                ? !activeVideoAsset?.durationSec ||
+                  timeline.playheadSec >= timeline.inSec + timeline.durationSec * timeline.speed - 0.5 * timeline.speed
+                : relPlayheadSec >= ctxLayer.endSec - 0.1)
+            }
+            onClick={() => {
+              if (ctxLayer.type === 'video' && !isMultiVideo) {
+                // #9: Single-video primary clip trim maps directly to timeline.inSec + durationSec
+                const origOut = timeline.inSec + timeline.durationSec * timeline.speed;
+                const nextIn = clamp(
+                  timeline.playheadSec,
+                  0,
+                  Math.max(0, origOut - 0.5 * timeline.speed),
+                );
+                const nextDur = clamp((origOut - nextIn) / timeline.speed, 0.5, maxStickerDur);
+                setInSec(Number(nextIn.toFixed(3)), true);
+                setDurationSec(nextDur, false);
+              } else {
+                updateLayer(ctxLayer.id, { startSec: Number(relPlayheadSec.toFixed(2)) });
+              }
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <ChevronRight size={12} /> Trim Start to Playhead
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={
+              ctxLayer.locked ||
+              (ctxLayer.type === 'video' && !isMultiVideo
+                ? !activeVideoAsset?.durationSec ||
+                  timeline.playheadSec <= timeline.inSec + 0.5 * timeline.speed
+                : relPlayheadSec <= ctxLayer.startSec + 0.1)
+            }
+            onClick={() => {
+              if (ctxLayer.type === 'video' && !isMultiVideo) {
+                // #9: Single-video primary clip trim maps directly to timeline.durationSec
+                const nextDur = clamp(
+                  (timeline.playheadSec - timeline.inSec) / Math.max(0.25, timeline.speed),
+                  0.5,
+                  maxStickerDur,
+                );
+                setDurationSec(nextDur, true);
+              } else {
+                updateLayer(ctxLayer.id, { endSec: Number(relPlayheadSec.toFixed(2)) });
+              }
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <ChevronLeft size={12} /> Trim End to Playhead
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={ctxLayer.locked}
+            onClick={() => {
+              if (ctxLayer.type === 'video' && !isMultiVideo && activeVideoAsset?.durationSec) {
+                setTimeline({ inSec: 0, playheadSec: 0 }, true);
+                setDurationSec(Math.min(maxStickerDur, activeVideoAsset.durationSec), false);
+              } else {
+                updateLayer(ctxLayer.id, { startSec: 0, endSec: timeline.durationSec });
+              }
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Maximize2 size={12} /> Fit Full Sticker Duration
+            </span>
+          </button>
+
+          <div className="sb-ctx-sep" />
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              updateLayer(ctxLayer.id, { locked: !ctxLayer.locked });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              {ctxLayer.locked ? <Unlock size={12} /> : <Lock size={12} />}
+              {ctxLayer.locked ? 'Unlock' : 'Lock'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              updateLayer(ctxLayer.id, { visible: !ctxLayer.visible });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              {ctxLayer.visible ? <EyeOff size={12} /> : <Eye size={12} />}
+              {ctxLayer.visible ? 'Hide' : 'Show'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item danger"
+            disabled={ctxLayer.locked}
+            onClick={() => {
+              deleteLayer(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Trash2 size={12} /> Delete
+            </span>
+            <span className="sb-ctx-kbd">Del</span>
+          </button>
+        </div>
+      )}
     </section>
   );
 }

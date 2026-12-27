@@ -32,6 +32,7 @@ export function ProjectsDialog({
   onRequestNewCanvas,
 }: ProjectsDialogProps) {
   const ref = useRef<HTMLDialogElement>(null);
+  const saveInputRef = useRef<HTMLInputElement>(null);
   const titleId = useId();
   useModalDialog(ref, open, onClose, true);
 
@@ -87,6 +88,15 @@ export function ProjectsDialog({
     }
     void fetchProjects();
   }, [open, mode, state.activeProjectId, state.activeProjectName, fetchProjects]);
+
+  useEffect(() => {
+    if (open && showSaveBar) {
+      requestAnimationFrame(() => {
+        saveInputRef.current?.focus({ preventScroll: true });
+        saveInputRef.current?.select();
+      });
+    }
+  }, [open, showSaveBar]);
 
   const handleSaveSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -254,11 +264,13 @@ export function ProjectsDialog({
             </div>
             <div className="row">
               <input
+                ref={saveInputRef}
                 type="text"
                 className="input"
                 placeholder="Project name (e.g., Cat Reaction Persian)"
                 value={saveName}
                 onChange={(e) => setSaveName(e.target.value)}
+                autoFocus
                 data-autofocus
               />
               <button type="submit" className="btn btn-ink" disabled={saving}>

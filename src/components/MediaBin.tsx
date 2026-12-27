@@ -3,6 +3,8 @@ import {
   Film,
   Image as ImageIcon,
   Layers,
+  ListPlus,
+  PictureInPicture2,
   Plus,
   Sparkles,
   Trash2,
@@ -15,6 +17,8 @@ export function MediaBin() {
     state,
     pickAndImportMedia,
     activateVideoAsset,
+    appendVideoClip,
+    addVideoOverlayLayer,
     addImageLayerFromAsset,
     clearVideoLayer,
     removeAsset,
@@ -87,86 +91,114 @@ export function MediaBin() {
                   else addImageLayerFromAsset(asset);
                 }}
               >
-                <div
-                  className={`media-thumb${asset.kind === 'image' ? ' checker-bg' : ''}`}
-                  style={asset.kind === 'video' ? { background: '#222' } : undefined}
-                >
-                  {imgThumbSrc ? (
-                    <img
-                      src={imgThumbSrc}
-                      alt=""
-                      loading="lazy"
-                    />
-                  ) : asset.kind === 'video' ? (
-                    <Film size={16} color="#E8E4D9" />
-                  ) : (
-                    <ImageIcon size={16} color="#625E55" />
-                  )}
-                  <span className="media-thumb-tag">
-                    {asset.kind === 'video'
-                      ? asset.durationSec != null
-                        ? formatDurationShort(asset.durationSec)
-                        : 'VID'
-                      : 'IMG'}
-                  </span>
-                </div>
-
-                <div className="media-info">
-                  <div className="media-name" title={asset.fileName}>
-                    {asset.fileName}
-                  </div>
-                  <div className="media-meta">
-                    <span>
-                      {asset.width}×{asset.height}
+                <div className="media-card-top">
+                  <div
+                    className={`media-thumb${asset.kind === 'image' ? ' checker-bg' : ''}`}
+                    style={asset.kind === 'video' ? { background: '#222' } : undefined}
+                  >
+                    {imgThumbSrc ? (
+                      <img
+                        src={imgThumbSrc}
+                        alt=""
+                        loading="lazy"
+                      />
+                    ) : asset.kind === 'video' ? (
+                      <Film size={16} color="#E8E4D9" />
+                    ) : (
+                      <ImageIcon size={16} color="#625E55" />
+                    )}
+                    <span className="media-thumb-tag">
+                      {asset.kind === 'video'
+                        ? asset.durationSec != null
+                          ? formatDurationShort(asset.durationSec)
+                          : 'VID'
+                        : 'IMG'}
                     </span>
-                    {asset.codec && <span>· {asset.codec.toUpperCase()}</span>}
-                    {asset.kind === 'video' && isBuilding && (
-                      <span style={{ color: 'var(--selection)' }}>
-                        · Proxy {Math.round(asset.proxyProgressPct)}%
+                  </div>
+
+                  <div className="media-info">
+                    <div className="media-name" title={asset.fileName}>
+                      {asset.fileName}
+                    </div>
+                    <div className="media-meta">
+                      <span>
+                        {asset.width}×{asset.height}
                       </span>
+                      {asset.codec && <span>· {asset.codec.toUpperCase()}</span>}
+                      {asset.kind === 'video' && isBuilding && (
+                        <span style={{ color: 'var(--selection)' }}>
+                          · Proxy {Math.round(asset.proxyProgressPct)}%
+                        </span>
+                      )}
+                    </div>
+                    {isBuilding && (
+                      <div className="media-proxy-bar">
+                        <div
+                          className="media-proxy-fill"
+                          style={{ width: `${Math.max(6, Math.min(100, asset.proxyProgressPct))}%` }}
+                        />
+                      </div>
                     )}
                   </div>
-                  {isBuilding && (
-                    <div className="media-proxy-bar">
-                      <div
-                        className="media-proxy-fill"
-                        style={{ width: `${Math.max(6, Math.min(100, asset.proxyProgressPct))}%` }}
-                      />
-                    </div>
-                  )}
-                </div>
 
-                <div className="media-actions">
-                  {asset.kind === 'video' ? (
-                    <button
-                      type="button"
-                      className={`btn btn-xs${isActiveVideo ? ' active' : ' btn-soft'}`}
-                      onClick={() => activateVideoAsset(asset.id)}
-                      title={isActiveVideo ? 'Active timeline clip' : 'Use as active video clip'}
-                    >
-                      {isActiveVideo ? <Check size={10} /> : <Film size={10} />}
-                      <span>{isActiveVideo ? 'Active' : 'Use'}</span>
-                    </button>
-                  ) : (
-                    <button
-                      type="button"
-                      className="btn btn-xs btn-soft"
-                      onClick={() => addImageLayerFromAsset(asset)}
-                      title="Add image as overlay layer on canvas"
-                    >
-                      <Layers size={10} />
-                      <span>Overlay</span>
-                    </button>
-                  )}
                   <button
                     type="button"
-                    className="btn btn-xs btn-danger-ghost"
+                    className="btn btn-icon-xs btn-danger-ghost"
+                    onMouseDown={(e) => e.preventDefault()}
                     onClick={() => removeAsset(asset.id)}
                     title="Remove from Media Bin"
                     aria-label={`Remove ${asset.fileName}`}
                   >
                     <Trash2 size={11} />
                   </button>
+                </div>
+
+                <div className="media-card-actions">
+                  {asset.kind === 'video' ? (
+                    <>
+                      <button
+                        type="button"
+                        className={`btn btn-xs media-act-grow${isActiveVideo ? ' active' : ' btn-soft'}`}
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => activateVideoAsset(asset.id)}
+                        title={isActiveVideo ? 'Primary timeline clip' : 'Set as primary video clip'}
+                      >
+                        {isActiveVideo ? <Check size={10} /> : <Film size={10} />}
+                        <span>{isActiveVideo ? 'Active' : 'Use'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-soft media-act-grow"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => appendVideoClip(asset.id)}
+                        title="Append sequentially after the current video clip on the timeline"
+                      >
+                        <ListPlus size={10} />
+                        <span>+ Clip</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-xs btn-soft media-act-grow"
+                        onMouseDown={(e) => e.preventDefault()}
+                        onClick={() => addVideoOverlayLayer(asset.id)}
+                        title="Add video/GIF as a Picture-in-Picture overlay layer"
+                      >
+                        <PictureInPicture2 size={10} />
+                        <span>+ PiP</span>
+                      </button>
+                    </>
+                  ) : (
+                    <button
+                      type="button"
+                      className="btn btn-xs btn-soft media-act-grow"
+                      onMouseDown={(e) => e.preventDefault()}
+                      onClick={() => addImageLayerFromAsset(asset)}
+                      title="Add image as overlay layer on canvas"
+                    >
+                      <Layers size={10} />
+                      <span>+ Add as Overlay</span>
+                    </button>
+                  )}
                 </div>
               </div>
             );

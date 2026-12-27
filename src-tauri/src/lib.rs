@@ -11,9 +11,10 @@ mod vp9_encoder;
 mod win_native;
 
 use std::path::PathBuf;
+use std::sync::atomic::Ordering;
 
 use serde_json::{json, Value};
-use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager, Size, State, WindowEvent};
 
 use crate::media_server::MediaServer;
 use crate::models::{
@@ -95,7 +96,7 @@ fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
     }
 }
 
-/// C1: Return canonical `AppSettings` directly via Serde (zero duplicate alias keys; `customOutputDir` is `null` when `None`).
+/// C1 + #5: Return canonical `AppSettings` directly via Serde while preserving live Rust-tracked window geometry.
 #[tauri::command]
 fn update_settings(
     state: State<'_, AppState>,
@@ -107,9 +108,15 @@ fn update_settings(
             normalized.custom_output_dir = None;
         }
     }
-    state.paths.save_settings(&normalized)?;
     if let Ok(mut guard) = state.settings.write() {
+        // #5: Preserve live Rust-tracked window size/maximized state so React settings saves never clobber it!
+        normalized.window_width = guard.window_width.or(normalized.window_width);
+        normalized.window_height = guard.window_height.or(normalized.window_height);
+        normalized.window_maximized = guard.window_maximized;
+        state.paths.save_settings(&normalized)?;
         *guard = normalized.clone();
+    } else {
+        state.paths.save_settings(&normalized)?;
     }
     Ok(normalized)
 }
@@ -236,6 +243,9 @@ fn open_file(path: String) -> Result<(), String> {
 
 #[tauri::command]
 fn confirm_close_app(app: AppHandle, state: State<'_, AppState>) {
+    if let Ok(guard) = state.settings.read() {
+        let _ = state.paths.save_settings(&guard);
+    }
     state.cancel_all_exports();
     // H1: Immediately terminate any running FFmpeg/ffprobe child processes before cleaning temp & exiting
     state.job_guard.terminate_all();
@@ -253,7 +263,20 @@ async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     if state.has_active_exports() {
         return Err("Please wait for or cancel the active sticker export before updating Stick Box.".into());
     }
-    state.job_guard.terminate_all();
+    if state
+        .app_update_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An app update is already in progress.".into());
+    }
+    struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _g = Guard(&state.app_update_in_flight);
     updater::install_app_update(&app, &state.paths).await
 }
 
@@ -271,6 +294,23 @@ async fn update_ffmpeg(
     if state.has_active_exports() {
         return Err("Please wait for or cancel the active sticker export before updating FFmpeg.".into());
     }
+    if state.has_in_flight_proxies() {
+        return Err("Please wait a moment for background video proxy preparation to finish before updating FFmpeg.".into());
+    }
+    if state
+        .ffmpeg_update_in_flight
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err("An FFmpeg update is already in progress.".into());
+    }
+    struct Guard<'a>(&'a std::sync::atomic::AtomicBool);
+    impl Drop for Guard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::SeqCst);
+        }
+    }
+    let _g = Guard(&state.ffmpeg_update_in_flight);
     let res = updater::update_ffmpeg(&app, &state.paths, force.unwrap_or(false)).await?;
     // L2: Invalidate cached SystemProfile so refreshed FFmpeg path/version shows up immediately
     if let Ok(mut guard) = state.cached_system.write() {
@@ -305,20 +345,76 @@ pub fn run() {
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))?;
             let state = AppState::new(paths.clone(), settings.clone(), media_server);
             app.manage(state);
+
+            // Wave 5: Restore last saved logical window size (clamped to monitor work area) & maximized state
+            if let Some(win) = app.get_webview_window("main") {
+                if let (Some(sw), Some(sh)) = (settings.window_width, settings.window_height) {
+                    let (max_w, max_h) = win
+                        .current_monitor()
+                        .ok()
+                        .flatten()
+                        .map(|m| {
+                            let scale = m.scale_factor().max(1.0);
+                            let sz = m.size();
+                            (
+                                ((sz.width as f64 / scale).floor() as u32).max(1120),
+                                ((sz.height as f64 / scale).floor() as u32).max(720),
+                            )
+                        })
+                        .unwrap_or((3840, 2160));
+                    let w = sw.clamp(1120, max_w);
+                    let h = sh.clamp(720, max_h);
+                    let _ = win.set_size(Size::Logical(LogicalSize::new(w as f64, h as f64)));
+                    let _ = win.center();
+                }
+                if settings.window_maximized {
+                    let _ = win.maximize();
+                }
+            }
             Ok(())
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                let app = window.app_handle();
-                if let Some(st) = app.try_state::<AppState>() {
-                    if st.has_active_exports() {
-                        api.prevent_close();
-                        let _ = app.emit("close-requested", ());
-                    } else {
-                        st.job_guard.terminate_all();
-                        st.paths.cleanup_temp();
+            match event {
+                WindowEvent::Resized(phys_size) => {
+                    // Track last non-maximized logical window size + maximized flag in memory (persisted on close)
+                    if phys_size.width > 0 && phys_size.height > 0 {
+                        let app = window.app_handle();
+                        if let Some(st) = app.try_state::<AppState>() {
+                            let is_max = window.is_maximized().unwrap_or(false);
+                            let is_min = window.is_minimized().unwrap_or(false);
+                            if !is_min {
+                                if let Ok(mut s) = st.settings.write() {
+                                    s.window_maximized = is_max;
+                                    if !is_max {
+                                        let scale = window.scale_factor().unwrap_or(1.0).max(1.0);
+                                        let lw = (phys_size.width as f64 / scale).round() as u32;
+                                        let lh = (phys_size.height as f64 / scale).round() as u32;
+                                        if lw >= 1000 && lh >= 640 {
+                                            s.window_width = Some(lw);
+                                            s.window_height = Some(lh);
+                                        }
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
+                WindowEvent::CloseRequested { api, .. } => {
+                    let app = window.app_handle();
+                    if let Some(st) = app.try_state::<AppState>() {
+                        if let Ok(guard) = st.settings.read() {
+                            let _ = st.paths.save_settings(&guard);
+                        }
+                        if st.has_active_exports() {
+                            api.prevent_close();
+                            let _ = app.emit("close-requested", ());
+                        } else {
+                            st.job_guard.terminate_all();
+                            st.paths.cleanup_temp();
+                        }
+                    }
+                }
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

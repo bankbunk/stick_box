@@ -34,12 +34,13 @@ import {
   Type,
   Upload,
 } from 'lucide-react';
-import { clamp, resolveTextDirection } from '../lib/format';
+import { clamp, isMultiVideoLayers, resolveTextDirection } from '../lib/format';
 import { useEditor, type EditorSnapshot } from '../lib/store';
 import { useAnchoredPopover } from '../lib/useAnchoredPopover';
 import { StudioStepper } from './StudioStepper';
 import {
   CANVAS_SIZE,
+  DEFAULT_TEXT_STYLE_DEFAULTS,
   type FreehandLayer,
   type FreehandPoint,
   type ImageLayer,
@@ -47,6 +48,7 @@ import {
   type ShapeLayer,
   type SystemFontInfo,
   type TextLayer,
+  type TextStyleDefaults,
   type VideoLayer,
   type VideoMaskKind,
 } from '../types';
@@ -88,14 +90,22 @@ const PROPERTIES_STYLES = `
   background: var(--bg-panel, #E8E4D9);
   color: var(--ink, #2D2D2D);
   font-family: var(--font-sans, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif);
+  container-type: inline-size;
+  container-name: inspector;
 }
 .sb-prop-hdr {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 6px;
   padding: 9px 12px 7px;
   border-bottom: 1px solid var(--border-hair, #C8C2B4);
   flex-shrink: 0;
+}
+.sb-prop-hdr-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
 }
 .sb-prop-title {
   font-size: 12px;
@@ -115,6 +125,47 @@ const PROPERTIES_STYLES = `
   border: 1px solid var(--border-hair, #C8C2B4);
   color: var(--ink-muted, #635F56);
 }
+.sb-prop-reset-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-muted, #635F56);
+  cursor: pointer;
+}
+.sb-prop-reset-btn:hover {
+  background: var(--bg-hover, #E2DDD0);
+  border-color: var(--border-hair, #C8C2B4);
+  color: var(--ink-strong, #1A1A1A);
+}
+.sb-reset-pop {
+  width: 210px;
+  padding: 9px 10px !important;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sb-reset-pop-title {
+  font-size: 11.5px;
+  font-weight: 800;
+  color: var(--ink-strong, #1A1A1A);
+}
+.sb-reset-pop-sub {
+  font-size: 10.5px;
+  color: var(--ink-muted, #635F56);
+  line-height: 1.35;
+}
+.sb-reset-pop-acts {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+}
 .sb-prop-body {
   flex: 1 1 auto;
   min-height: 0;
@@ -128,6 +179,33 @@ const PROPERTIES_STYLES = `
 }
 .sb-prop-body > * {
   flex-shrink: 0;
+}
+.sb-prop-cards-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.sb-prop-primary-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+@container inspector (min-width: 390px) {
+  .sb-prop-cards-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+    align-items: start;
+  }
+  .sb-prop-primary-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 9px;
+    align-items: start;
+  }
+  .sb-prop-span2 {
+    grid-column: 1 / -1;
+  }
 }
 .sb-prop-field {
   display: flex;
@@ -143,7 +221,7 @@ const PROPERTIES_STYLES = `
 }
 .sb-prop-grid2 {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 7px;
 }
 .sb-prop-lbl {
@@ -156,7 +234,7 @@ const PROPERTIES_STYLES = `
 }
 .sb-prop-textarea {
   width: 100%;
-  min-height: 62px;
+  min-height: 60px;
   max-height: 130px;
   resize: vertical;
   padding: 7px 8px;
@@ -256,6 +334,15 @@ const PROPERTIES_STYLES = `
   border-color: var(--accent-hover, #B71C1C);
   color: #FFFFFF;
 }
+.sb-prop-btn.danger-solid {
+  background: var(--accent, #D32F2F);
+  border-color: var(--border-ink, #2D2D2D);
+  color: #FFFFFF;
+}
+.sb-prop-btn.danger-solid:hover:not(:disabled) {
+  background: var(--accent-hover, #B71C1C);
+  color: #FFFFFF;
+}
 .sb-prop-range {
   width: 100%;
   accent-color: var(--ink, #2D2D2D);
@@ -266,6 +353,7 @@ const PROPERTIES_STYLES = `
   display: flex;
   align-items: center;
   gap: 6px;
+  flex-wrap: wrap;
 }
 .sb-prop-swatch-wrap {
   position: relative;
@@ -287,7 +375,7 @@ const PROPERTIES_STYLES = `
   cursor: pointer;
 }
 .sb-prop-hex {
-  width: 78px;
+  width: 74px;
   height: 28px;
   padding: 0 6px;
   border: 1.5px solid var(--border-ink, #2D2D2D);
@@ -590,6 +678,70 @@ function simplifyPoints(pts: FreehandPoint[], epsilon: number): FreehandPoint[] 
 }
 
 // ---------------------------------------------------------------------------
+// Subtle Icon-Only Reset Button with Confirmation Popover
+// ---------------------------------------------------------------------------
+function ResetConfirmIconButton({
+  title,
+  description,
+  onConfirm,
+}: {
+  title: string;
+  description: string;
+  onConfirm: () => void;
+}) {
+  const { popoverId, triggerRef, popoverRef, close, triggerStyle, popoverStyle, alignClass } =
+    useAnchoredPopover({ align: 'end' });
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="sb-prop-reset-btn"
+        popoverTarget={popoverId}
+        style={triggerStyle}
+        title={title}
+        aria-label={title}
+      >
+        <RotateCcw size={12} />
+      </button>
+
+      <div
+        ref={popoverRef}
+        id={popoverId}
+        popover="auto"
+        className={`pop-panel sb-reset-pop ${alignClass}`}
+        style={popoverStyle}
+      >
+        <div className="sb-reset-pop-title">{title}?</div>
+        <div className="sb-reset-pop-sub">{description}</div>
+        <div className="sb-reset-pop-acts">
+          <button
+            type="button"
+            className="sb-prop-btn"
+            style={{ height: 24, padding: '0 8px' }}
+            onClick={close}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            className="sb-prop-btn danger-solid"
+            style={{ height: 24, padding: '0 9px' }}
+            onClick={() => {
+              onConfirm();
+              close();
+            }}
+          >
+            Reset
+          </button>
+        </div>
+      </div>
+    </>
+  );
+}
+
+// ---------------------------------------------------------------------------
 // Reusable Compact Color Field (swatch + hex + quick studio dots)
 // ---------------------------------------------------------------------------
 function ColorControl({
@@ -706,12 +858,14 @@ function SectionBox({
   enabled,
   onToggleEnabled,
   defaultOpen = false,
+  className = '',
   children,
 }: {
   title: string;
   enabled?: boolean;
   onToggleEnabled?: (next: boolean) => void;
   defaultOpen?: boolean;
+  className?: string;
   children: ReactNode;
 }) {
   const [isOpen, setIsOpen] = useState(() => Boolean(defaultOpen || enabled));
@@ -727,7 +881,7 @@ function SectionBox({
 
   return (
     <details
-      className="sb-prop-details"
+      className={`sb-prop-details${className ? ` ${className}` : ''}`}
       open={isOpen}
       onToggle={(e) => setIsOpen(e.currentTarget.open)}
     >
@@ -737,10 +891,7 @@ function SectionBox({
           {title}
         </span>
         {onToggleEnabled !== undefined && (
-          <label
-            className="sb-prop-toggle"
-            onClick={(e) => e.stopPropagation()}
-          >
+          <label className="sb-prop-toggle" onClick={(e) => e.stopPropagation()}>
             <input
               type="checkbox"
               checked={Boolean(enabled)}
@@ -845,11 +996,9 @@ function VirtualFontPicker({
     });
   }, [fonts, query, rtlOnly]);
 
-  // Clear hover preview & focus search box on popover open/close
   useEffect(() => {
     if (open) {
       window.requestAnimationFrame(() => searchRef.current?.focus());
-      // Scroll selected font into view when opening
       const idx = filtered.findIndex((f) => f.family.toLowerCase() === value.toLowerCase());
       if (idx >= 0 && listRef.current) {
         const nextTop = Math.max(0, idx * FONT_ROW_HEIGHT - FONT_LIST_HEIGHT / 3);
@@ -857,11 +1006,12 @@ function VirtualFontPicker({
         setScrollTop(nextTop);
       }
     } else {
+      // #23: Clear search query when closing so reopening shows the full list
+      setQuery('');
       onHoverPreview(null);
     }
   }, [open]);
 
-  // Reset scroll to top when filter changes
   useEffect(() => {
     if (listRef.current) listRef.current.scrollTop = 0;
     setScrollTop(0);
@@ -982,6 +1132,7 @@ function VirtualFontPicker({
                     onMouseEnter={() => onHoverPreview(font.family)}
                     onClick={() => {
                       onHoverPreview(null);
+                      setQuery('');
                       onSelect(font);
                       close();
                     }}
@@ -1016,7 +1167,6 @@ function VirtualFontPicker({
 export function PropertiesPanel() {
   const {
     state,
-    settings,
     fonts,
     fontsLoaded,
     selectedLayer,
@@ -1025,7 +1175,8 @@ export function PropertiesPanel() {
     setCanvasBg,
     setBackdrop,
     setPreviewFontFamily,
-    saveSettings,
+    updateTextDefaults,
+    resetTextDefaults,
     refreshFonts,
     addTextLayer,
     addShapeLayer,
@@ -1035,17 +1186,36 @@ export function PropertiesPanel() {
     commitSnapshot,
   } = useEditor();
 
-  // Slider undo coalescing helper
+  // #18.3: Slider undo coalescing helper — handles pointer cancel, blur, no-op skips, & keyboard adjustments!
   const dragSnapRef = useRef<EditorSnapshot | null>(null);
+  const dragDirtyRef = useRef(false);
   const startSliderDrag = useCallback(() => {
-    if (!dragSnapRef.current) dragSnapRef.current = beginSnapshot();
+    if (!dragSnapRef.current) {
+      dragSnapRef.current = beginSnapshot();
+      dragDirtyRef.current = false;
+    }
   }, [beginSnapshot]);
   const endSliderDrag = useCallback(() => {
     if (dragSnapRef.current) {
-      commitSnapshot(dragSnapRef.current);
+      if (dragDirtyRef.current) {
+        commitSnapshot(dragSnapRef.current);
+      }
       dragSnapRef.current = null;
+      dragDirtyRef.current = false;
     }
   }, [commitSnapshot]);
+  const handleSliderChange = useCallback(
+    (apply: (recordHistory: boolean) => void) => {
+      if (dragSnapRef.current) {
+        dragDirtyRef.current = true;
+        apply(false);
+      } else {
+        // Keyboard arrow/Home/End/PageUp adjustment when not pointer-dragging
+        apply(true);
+      }
+    },
+    [],
+  );
 
   const badgeText = selectedLayer
     ? selectedLayer.type === 'freehand'
@@ -1053,13 +1223,123 @@ export function PropertiesPanel() {
       : selectedLayer.type.toUpperCase()
     : 'CANVAS';
 
+  const handleHeaderReset = () => {
+    if (!selectedLayer) return;
+    if (selectedLayer.type === 'text') {
+      resetTextDefaults();
+      const d = DEFAULT_TEXT_STYLE_DEFAULTS;
+      updateLayer(selectedLayer.id, {
+        fontFamily: d.fontFamily,
+        fontWeight: d.fontWeight,
+        italic: d.italic,
+        fontSize: d.fontSize,
+        lineHeight: d.lineHeight,
+        color: d.color,
+        align: d.align,
+        dir: d.direction,
+        strokeEnabled: d.strokeEnabled,
+        strokeColor: d.strokeColor,
+        strokeWidth: d.strokeWidth,
+        shadowEnabled: d.shadowEnabled,
+        shadowColor: d.shadowColor,
+        shadowBlur: d.shadowBlur,
+        shadowX: d.shadowOffsetX,
+        shadowY: d.shadowOffsetY,
+        bgEnabled: d.bgEnabled,
+        bgColor: d.bgColor,
+        bgOpacity: d.bgOpacity,
+        bgPaddingX: d.bgPaddingX,
+        bgPaddingY: d.bgPaddingY,
+        bgRadius: d.bgRadius,
+        opacity: 1,
+        rotationDeg: 0,
+      });
+    } else if (selectedLayer.type === 'video') {
+      updateLayer(selectedLayer.id, {
+        panX: 0,
+        panY: 0,
+        zoom: 1,
+        rotationDeg: 0,
+        flipH: false,
+        flipV: false,
+        opacity: 1,
+        maskKind: 'none',
+        maskRadiusPx: 48,
+      });
+    } else if (selectedLayer.type === 'shape') {
+      updateLayer(selectedLayer.id, {
+        x: CANVAS_SIZE / 2,
+        y: CANVAS_SIZE / 2,
+        rotationDeg: 0,
+        opacity: 1,
+      });
+    } else if (selectedLayer.type === 'image') {
+      const asset = state.mediaBin.find((a) => a.id === selectedLayer.assetId) ?? null;
+      const aspect =
+        asset && asset.width > 0 && asset.height > 0
+          ? asset.width / asset.height
+          : selectedLayer.width / Math.max(1, selectedLayer.height);
+      const maxDim = 280;
+      const w = aspect >= 1 ? maxDim : Math.round(maxDim * aspect);
+      const h = aspect >= 1 ? Math.round(maxDim / aspect) : maxDim;
+      updateLayer(selectedLayer.id, {
+        x: CANVAS_SIZE / 2,
+        y: CANVAS_SIZE / 2,
+        width: w,
+        height: h,
+        rotationDeg: 0,
+        flipH: false,
+        flipV: false,
+        opacity: 1,
+        cornerRadius: 0,
+        circleCrop: false,
+        shadowEnabled: false,
+      });
+    } else if (selectedLayer.type === 'freehand') {
+      updateLayer(selectedLayer.id, {
+        x: 0,
+        y: 0,
+        scaleX: 1,
+        scaleY: 1,
+        rotationDeg: 0,
+        opacity: 1,
+      });
+    }
+  };
+
+  const resetMeta = selectedLayer
+    ? selectedLayer.type === 'text'
+      ? {
+          title: 'Reset Text Style',
+          description: 'Restore default font, colors, outline, shadow, and text style defaults.',
+        }
+      : selectedLayer.type === 'video'
+        ? {
+            title: 'Reset Video Transform',
+            description: 'Reset pan, zoom, rotation, flip, opacity, and alpha sticker mask.',
+          }
+        : {
+            title: 'Reset Layer Transform',
+            description: 'Center position and restore default rotation and opacity.',
+          }
+    : null;
+
   return (
     <section className="properties-panel sb-prop" aria-label="Properties Inspector">
       <style>{PROPERTIES_STYLES}</style>
 
       <div className="sb-prop-hdr">
         <span className="sb-prop-title">PROPERTIES</span>
-        <span className="sb-prop-pill">{badgeText}</span>
+        <div className="sb-prop-hdr-right">
+          {resetMeta && (
+            <ResetConfirmIconButton
+              title={resetMeta.title}
+              description={resetMeta.description}
+              onConfirm={handleHeaderReset}
+            />
+          )}
+          <span className="sb-prop-pill">{badgeText}</span>
+        </div>
       </div>
 
       <div className="sb-prop-body">
@@ -1084,11 +1364,12 @@ export function PropertiesPanel() {
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onHoverFont={setPreviewFontFamily}
             onRefreshFonts={() => refreshFonts(true)}
-            onRememberTextPrefs={(prefs) => {
-              void saveSettings({ ...settings, ...prefs });
-            }}
+            onPersistTextDefaults={updateTextDefaults}
+            onBeginSnapshot={beginSnapshot}
+            onCommitSnapshot={commitSnapshot}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
+            onSliderChange={handleSliderChange}
           />
         )}
 
@@ -1099,6 +1380,7 @@ export function PropertiesPanel() {
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
+            onSliderChange={handleSliderChange}
           />
         )}
 
@@ -1110,6 +1392,7 @@ export function PropertiesPanel() {
             onDelete={() => deleteLayer(selectedLayer.id)}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
+            onSliderChange={handleSliderChange}
           />
         )}
 
@@ -1121,15 +1404,22 @@ export function PropertiesPanel() {
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
+            onSliderChange={handleSliderChange}
           />
         )}
 
         {selectedLayer?.type === 'video' && (
           <VideoInspector
             layer={selectedLayer}
+            asset={state.mediaBin.find((a) => a.id === selectedLayer.assetId) ?? null}
+            timelineInSec={state.timeline.inSec}
+            timelineSpeed={state.timeline.speed}
+            durationSec={state.timeline.durationSec}
+            isMultiVideo={isMultiVideoLayers(state.layers)}
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
+            onSliderChange={handleSliderChange}
           />
         )}
       </div>
@@ -1138,7 +1428,7 @@ export function PropertiesPanel() {
 }
 
 // ===========================================================================
-// 1. Text Layer Inspector
+// 1. Text Layer Inspector (Adaptive 2-column @container layout + Auto-Persisted Defaults)
 // ===========================================================================
 function TextInspector({
   layer,
@@ -1148,9 +1438,12 @@ function TextInspector({
   onUpdate,
   onHoverFont,
   onRefreshFonts,
-  onRememberTextPrefs,
+  onPersistTextDefaults,
+  onBeginSnapshot,
+  onCommitSnapshot,
   onSliderStart,
   onSliderEnd,
+  onSliderChange,
 }: {
   layer: TextLayer;
   fonts: SystemFontInfo[];
@@ -1159,15 +1452,34 @@ function TextInspector({
   onUpdate: (patch: Partial<TextLayer>, recordHistory?: boolean) => void;
   onHoverFont: (family: string | null) => void;
   onRefreshFonts: () => void;
-  onRememberTextPrefs: (prefs: {
-    lastFontFamily?: string;
-    lastFontWeight?: number;
-    lastFontSize?: number;
-    lastTextColor?: string;
-  }) => void;
+  onPersistTextDefaults: (partial: Partial<TextStyleDefaults>) => void;
+  onBeginSnapshot: () => EditorSnapshot;
+  onCommitSnapshot: (snapshot: EditorSnapshot) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
+  onSliderChange: (apply: (recordHistory: boolean) => void) => void;
 }) {
+  // #18.1: Coalesce textarea typing undo snapshots via 400ms idle debounce + blur flush
+  const textUndoSnapRef = useRef<EditorSnapshot | null>(null);
+  const textUndoDirtyRef = useRef(false);
+  const textUndoTimerRef = useRef<number | null>(null);
+
+  const flushTextUndo = useCallback(() => {
+    if (textUndoTimerRef.current !== null) {
+      window.clearTimeout(textUndoTimerRef.current);
+      textUndoTimerRef.current = null;
+    }
+    if (textUndoSnapRef.current && textUndoDirtyRef.current) {
+      onCommitSnapshot(textUndoSnapRef.current);
+    }
+    textUndoSnapRef.current = null;
+    textUndoDirtyRef.current = false;
+  }, [onCommitSnapshot]);
+
+  useEffect(() => {
+    return () => flushTextUndo();
+  }, [layer.id, flushTextUndo]);
+
   const matchedFont = useMemo(
     () => fonts.find((f) => f.family.toLowerCase() === layer.fontFamily.toLowerCase()) ?? null,
     [fonts, layer.fontFamily],
@@ -1183,419 +1495,480 @@ function TextInspector({
   const resolvedDir = resolveTextDirection(layer.text, layer.dir);
   const parsedShadow = useMemo(() => parseColorWithAlpha(layer.shadowColor), [layer.shadowColor]);
 
+  // Helper that updates both the layer and persistent textDefaults simultaneously
+  const updateStyle = (
+    patch: Partial<TextLayer>,
+    defaultsPatch: Partial<TextStyleDefaults>,
+    record = true,
+  ) => {
+    onUpdate(patch, record);
+    onPersistTextDefaults(defaultsPatch);
+  };
+
   return (
     <>
-      {/* Multiline RTL-aware text input */}
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Text Content</span>
-          <span className="mono" style={{ fontSize: 10 }}>
-            {layer.dir === 'auto' ? `Auto → ${resolvedDir.toUpperCase()}` : layer.dir.toUpperCase()}
-          </span>
-        </div>
-        <textarea
-          className="sb-prop-textarea"
-          dir={layer.dir === 'auto' ? 'auto' : layer.dir}
-          value={layer.text}
-          placeholder="Type sticker text…"
-          style={{ fontFamily: `"${layer.fontFamily}", var(--font-sans)` }}
-          onChange={(e) => {
-            const nextText = e.target.value;
-            const autoName = nextText.split('\n')[0].trim().slice(0, 22) || 'Text';
-            const shouldSyncName =
-              layer.name === 'New Text' ||
-              layer.name === 'Text' ||
-              layer.name === layer.text.split('\n')[0].trim().slice(0, 22);
-            onUpdate(shouldSyncName ? { text: nextText, name: autoName } : { text: nextText });
-          }}
-        />
-      </div>
-
-      {/* Auto / RTL / LTR Direction Segmented Buttons */}
-      <div className="sb-prop-field">
-        <span className="sb-prop-lbl">Text Direction (Persian / RTL)</span>
-        <div className="sb-prop-seg" role="group" aria-label="Text direction">
-          {(['auto', 'rtl', 'ltr'] as const).map((d) => (
-            <button
-              key={d}
-              type="button"
-              className={`sb-prop-seg-btn${layer.dir === d ? ' active' : ''}`}
-              onClick={() => onUpdate({ dir: d })}
-            >
-              {d === 'auto' ? 'Auto' : d === 'rtl' ? 'RTL' : 'LTR'}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Virtualized Searchable System Font Picker */}
-      <div className="sb-prop-field">
-        <span className="sb-prop-lbl">Font Family</span>
-        <VirtualFontPicker
-          value={layer.fontFamily}
-          fonts={fonts}
-          fontsLoaded={fontsLoaded}
-          onHoverPreview={onHoverFont}
-          onRefresh={onRefreshFonts}
-          onSelect={(font) => {
-            // Pick closest available weight in newly selected font
-            const ws = font.weights.length > 0 ? font.weights : [400, 700];
-            const bestWeight = ws.reduce((best, cur) =>
-              Math.abs(cur - layer.fontWeight) < Math.abs(best - layer.fontWeight) ? cur : best,
-            );
-            onUpdate({ fontFamily: font.family, fontWeight: bestWeight });
-            onRememberTextPrefs({ lastFontFamily: font.family, lastFontWeight: bestWeight });
-          }}
-        />
-      </div>
-
-      {/* Weight + Italic */}
-      <div className="sb-prop-row">
-        <div className="sb-prop-field" style={{ flex: 1 }}>
-          <span className="sb-prop-lbl">Weight</span>
-          <select
-            className="sb-prop-select"
-            value={layer.fontWeight}
+      <div className="sb-prop-primary-grid">
+        {/* Multiline RTL-aware text input (always full width) */}
+        <div className="sb-prop-field sb-prop-span2">
+          <div className="sb-prop-lbl">
+            <span>Text Content</span>
+            <span className="mono" style={{ fontSize: 10 }}>
+              {layer.dir === 'auto' ? `Auto → ${resolvedDir.toUpperCase()}` : layer.dir.toUpperCase()}
+            </span>
+          </div>
+          <textarea
+            className="sb-prop-textarea"
+            dir={layer.dir === 'auto' ? 'auto' : layer.dir}
+            value={layer.text}
+            placeholder="Type sticker text…"
+            style={{ fontFamily: `"${layer.fontFamily}", var(--font-sans)` }}
+            onFocus={() => {
+              if (!textUndoSnapRef.current) {
+                textUndoSnapRef.current = onBeginSnapshot();
+                textUndoDirtyRef.current = false;
+              }
+            }}
+            onBlur={flushTextUndo}
             onChange={(e) => {
-              const fontWeight = Number(e.target.value);
-              onUpdate({ fontWeight });
-              onRememberTextPrefs({ lastFontWeight: fontWeight });
+              if (!textUndoSnapRef.current) {
+                textUndoSnapRef.current = onBeginSnapshot();
+              }
+              textUndoDirtyRef.current = true;
+              if (textUndoTimerRef.current !== null) {
+                window.clearTimeout(textUndoTimerRef.current);
+              }
+              textUndoTimerRef.current = window.setTimeout(flushTextUndo, 400);
+
+              const nextText = e.target.value;
+              const autoName = nextText.split('\n')[0].trim().slice(0, 22) || 'Text';
+              const shouldSyncName =
+                layer.name === 'New Text' ||
+                layer.name === 'Text' ||
+                layer.name === layer.text.split('\n')[0].trim().slice(0, 22);
+              onUpdate(
+                shouldSyncName ? { text: nextText, name: autoName } : { text: nextText },
+                false,
+              );
             }}
-          >
-            {availableWeights.map((w) => (
-              <option key={w} value={w}>
-                {WEIGHT_LABELS[w] ?? `${w}`}
-              </option>
+          />
+        </div>
+
+        {/* Virtualized Searchable System Font Picker */}
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Font Family</span>
+          <VirtualFontPicker
+            value={layer.fontFamily}
+            fonts={fonts}
+            fontsLoaded={fontsLoaded}
+            onHoverPreview={onHoverFont}
+            onRefresh={onRefreshFonts}
+            onSelect={(font) => {
+              const ws = font.weights.length > 0 ? font.weights : [400, 700];
+              const bestWeight = ws.reduce((best, cur) =>
+                Math.abs(cur - layer.fontWeight) < Math.abs(best - layer.fontWeight) ? cur : best,
+              );
+              updateStyle(
+                { fontFamily: font.family, fontWeight: bestWeight },
+                { fontFamily: font.family, fontWeight: bestWeight },
+              );
+            }}
+          />
+        </div>
+
+        {/* Auto / RTL / LTR Direction Segmented Buttons */}
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Text Direction</span>
+          <div className="sb-prop-seg" role="group" aria-label="Text direction">
+            {(['auto', 'rtl', 'ltr'] as const).map((d) => (
+              <button
+                key={d}
+                type="button"
+                className={`sb-prop-seg-btn${layer.dir === d ? ' active' : ''}`}
+                onClick={() => updateStyle({ dir: d }, { direction: d })}
+              >
+                {d === 'auto' ? 'Auto' : d === 'rtl' ? 'RTL' : 'LTR'}
+              </button>
             ))}
-          </select>
-        </div>
-        <div className="sb-prop-field" style={{ width: 54 }}>
-          <span className="sb-prop-lbl">Style</span>
-          <button
-            type="button"
-            className={`sb-prop-btn${layer.italic ? ' active' : ''}`}
-            title="Toggle Italic"
-            onClick={() => onUpdate({ italic: !layer.italic })}
-          >
-            <Italic size={13} />
-          </button>
-        </div>
-      </div>
-
-      {/* Size & Line Height Steppers */}
-      <div className="sb-prop-grid2">
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Font Size</span>
-          <StudioStepper
-            compact
-            ariaLabel="Font Size"
-            value={layer.fontSize}
-            min={10}
-            max={220}
-            step={2}
-            suffix="px"
-            onChange={(fontSize) => {
-              onUpdate({ fontSize });
-              onRememberTextPrefs({ lastFontSize: fontSize });
-            }}
-          />
-        </div>
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Line Height</span>
-          <StudioStepper
-            compact
-            ariaLabel="Line Height"
-            value={layer.lineHeight}
-            min={0.8}
-            max={2.4}
-            step={0.05}
-            decimals={2}
-            onChange={(lineHeight) => onUpdate({ lineHeight })}
-          />
-        </div>
-      </div>
-
-      {/* Text Fill Color */}
-      <div className="sb-prop-field">
-        <span className="sb-prop-lbl">Text Color</span>
-        <ColorControl
-          ariaLabel="Text Color"
-          value={layer.color}
-          onChange={(color) => {
-            onUpdate({ color });
-            onRememberTextPrefs({ lastTextColor: color });
-          }}
-        />
-      </div>
-
-      {/* Alignment + Center on Canvas */}
-      <div className="sb-prop-row">
-        <div className="sb-prop-seg" style={{ flex: 1 }} role="group" aria-label="Text alignment">
-          <button
-            type="button"
-            className={`sb-prop-seg-btn${layer.align === 'left' ? ' active' : ''}`}
-            title="Align Left"
-            onClick={() => onUpdate({ align: 'left' })}
-          >
-            <AlignLeft size={13} />
-          </button>
-          <button
-            type="button"
-            className={`sb-prop-seg-btn${layer.align === 'center' ? ' active' : ''}`}
-            title="Align Center"
-            onClick={() => onUpdate({ align: 'center' })}
-          >
-            <AlignCenter size={13} />
-          </button>
-          <button
-            type="button"
-            className={`sb-prop-seg-btn${layer.align === 'right' ? ' active' : ''}`}
-            title="Align Right"
-            onClick={() => onUpdate({ align: 'right' })}
-          >
-            <AlignRight size={13} />
-          </button>
-        </div>
-
-        <button
-          type="button"
-          className="sb-prop-btn"
-          title="Center text on 512×512 canvas"
-          onClick={() => onUpdate({ x: CANVAS_SIZE / 2, y: CANVAS_SIZE / 2 })}
-        >
-          <AlignHorizontalJustifyCenter size={13} />
-          <span>Center</span>
-        </button>
-      </div>
-
-      {/* Collapsible Stroke / Outline */}
-      <SectionBox
-        title="Stroke / Outline"
-        enabled={layer.strokeEnabled}
-        onToggleEnabled={(strokeEnabled) => onUpdate({ strokeEnabled })}
-      >
-        <ColorControl
-          ariaLabel="Stroke Color"
-          value={layer.strokeColor}
-          showDots={false}
-          onChange={(strokeColor) => onUpdate({ strokeColor })}
-        />
-        <div className="sb-prop-field">
-          <div className="sb-prop-lbl">
-            <span>Width</span>
-            <span className="mono">{layer.strokeWidth}px</span>
           </div>
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            min={0}
-            max={24}
-            step={1}
-            value={layer.strokeWidth}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) => onUpdate({ strokeWidth: Number(e.target.value) }, false)}
-          />
         </div>
-      </SectionBox>
 
-      {/* Collapsible Drop Shadow */}
-      <SectionBox
-        title="Drop Shadow"
-        enabled={layer.shadowEnabled}
-        onToggleEnabled={(shadowEnabled) => onUpdate({ shadowEnabled })}
-      >
-        <ColorControl
-          ariaLabel="Shadow Color"
-          value={parsedShadow.hex}
-          showDots={false}
-          onChange={(hex) => onUpdate({ shadowColor: formatRgba(hex, parsedShadow.alpha) })}
-        />
-        <div className="sb-prop-field">
-          <div className="sb-prop-lbl">
-            <span>Shadow Opacity</span>
-            <span className="mono">{Math.round(parsedShadow.alpha * 100)}%</span>
+        {/* Weight + Italic */}
+        <div className="sb-prop-row">
+          <div className="sb-prop-field" style={{ flex: 1 }}>
+            <span className="sb-prop-lbl">Weight</span>
+            <select
+              className="sb-prop-select"
+              value={layer.fontWeight}
+              onChange={(e) => {
+                const fontWeight = Number(e.target.value);
+                updateStyle({ fontWeight }, { fontWeight });
+              }}
+            >
+              {availableWeights.map((w) => (
+                <option key={w} value={w}>
+                  {WEIGHT_LABELS[w] ?? `${w}`}
+                </option>
+              ))}
+            </select>
           </div>
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            min={0.05}
-            max={1}
-            step={0.05}
-            value={parsedShadow.alpha}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) =>
-              onUpdate({ shadowColor: formatRgba(parsedShadow.hex, Number(e.target.value)) }, false)
-            }
-          />
-        </div>
-        <div className="sb-prop-field">
-          <div className="sb-prop-lbl">
-            <span>Blur</span>
-            <span className="mono">{layer.shadowBlur}px</span>
+          <div className="sb-prop-field" style={{ width: 52 }}>
+            <span className="sb-prop-lbl">Style</span>
+            <button
+              type="button"
+              className={`sb-prop-btn${layer.italic ? ' active' : ''}`}
+              title="Toggle Italic"
+              onClick={() => updateStyle({ italic: !layer.italic }, { italic: !layer.italic })}
+            >
+              <Italic size={13} />
+            </button>
           </div>
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            min={0}
-            max={32}
-            step={1}
-            value={layer.shadowBlur}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) => onUpdate({ shadowBlur: Number(e.target.value) }, false)}
-          />
         </div>
+
+        {/* Size & Line Height Steppers */}
         <div className="sb-prop-grid2">
           <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Offset X</span>
+            <span className="sb-prop-lbl">Size</span>
             <StudioStepper
               compact
-              value={layer.shadowX}
-              min={-24}
-              max={24}
-              step={1}
-              suffix="px"
-              onChange={(shadowX) => onUpdate({ shadowX })}
-            />
-          </div>
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Offset Y</span>
-            <StudioStepper
-              compact
-              value={layer.shadowY}
-              min={-24}
-              max={24}
-              step={1}
-              suffix="px"
-              onChange={(shadowY) => onUpdate({ shadowY })}
-            />
-          </div>
-        </div>
-      </SectionBox>
-
-      {/* Collapsible Background Pill */}
-      <SectionBox
-        title="Background Pill"
-        enabled={layer.bgEnabled}
-        onToggleEnabled={(bgEnabled) => onUpdate({ bgEnabled })}
-      >
-        <ColorControl
-          ariaLabel="Background Pill Color"
-          value={layer.bgColor}
-          showDots={false}
-          onChange={(bgColor) => onUpdate({ bgColor })}
-        />
-        <div className="sb-prop-field">
-          <div className="sb-prop-lbl">
-            <span>Pill Opacity</span>
-            <span className="mono">{Math.round(layer.bgOpacity * 100)}%</span>
-          </div>
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            min={0.05}
-            max={1}
-            step={0.05}
-            value={layer.bgOpacity}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) => onUpdate({ bgOpacity: Number(e.target.value) }, false)}
-          />
-        </div>
-        <div className="sb-prop-grid2">
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Pad X</span>
-            <StudioStepper
-              compact
-              value={layer.bgPaddingX}
-              min={0}
-              max={64}
+              ariaLabel="Font Size"
+              value={layer.fontSize}
+              min={10}
+              max={220}
               step={2}
               suffix="px"
-              onChange={(bgPaddingX) => onUpdate({ bgPaddingX })}
+              onChange={(fontSize) => updateStyle({ fontSize }, { fontSize })}
             />
           </div>
           <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Pad Y</span>
+            <span className="sb-prop-lbl">Line Ht</span>
             <StudioStepper
               compact
-              value={layer.bgPaddingY}
+              ariaLabel="Line Height"
+              value={layer.lineHeight}
+              min={0.8}
+              max={2.4}
+              step={0.05}
+              decimals={2}
+              onChange={(lineHeight) => updateStyle({ lineHeight }, { lineHeight })}
+            />
+          </div>
+        </div>
+
+        {/* Text Fill Color */}
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Text Color</span>
+          <ColorControl
+            ariaLabel="Text Color"
+            value={layer.color}
+            onChange={(color) => updateStyle({ color }, { color })}
+          />
+        </div>
+
+        {/* Alignment + Center on Canvas */}
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Alignment</span>
+          <div className="sb-prop-row">
+            <div className="sb-prop-seg" style={{ flex: 1 }} role="group" aria-label="Text alignment">
+              <button
+                type="button"
+                className={`sb-prop-seg-btn${layer.align === 'left' ? ' active' : ''}`}
+                title="Align Left"
+                onClick={() => updateStyle({ align: 'left' }, { align: 'left' })}
+              >
+                <AlignLeft size={13} />
+              </button>
+              <button
+                type="button"
+                className={`sb-prop-seg-btn${layer.align === 'center' ? ' active' : ''}`}
+                title="Align Center"
+                onClick={() => updateStyle({ align: 'center' }, { align: 'center' })}
+              >
+                <AlignCenter size={13} />
+              </button>
+              <button
+                type="button"
+                className={`sb-prop-seg-btn${layer.align === 'right' ? ' active' : ''}`}
+                title="Align Right"
+                onClick={() => updateStyle({ align: 'right' }, { align: 'right' })}
+              >
+                <AlignRight size={13} />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              className="sb-prop-btn"
+              title="Center text on 512×512 canvas"
+              onClick={() => onUpdate({ x: CANVAS_SIZE / 2, y: CANVAS_SIZE / 2 })}
+            >
+              <AlignHorizontalJustifyCenter size={13} />
+              <span>Center</span>
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Collapsible Effect Cards — flow 2-column cleanly at >= 390px */}
+      <div className="sb-prop-cards-grid">
+        {/* Stroke / Outline */}
+        <SectionBox
+          title="Stroke / Outline"
+          enabled={layer.strokeEnabled}
+          onToggleEnabled={(strokeEnabled) =>
+            updateStyle({ strokeEnabled }, { strokeEnabled })
+          }
+        >
+          <ColorControl
+            ariaLabel="Stroke Color"
+            value={layer.strokeColor}
+            showDots={false}
+            onChange={(strokeColor) => updateStyle({ strokeColor }, { strokeColor })}
+          />
+          <div className="sb-prop-field">
+            <div className="sb-prop-lbl">
+              <span>Width</span>
+              <span className="mono">{layer.strokeWidth}px</span>
+            </div>
+            <input
+              type="range"
+              className="studio-range sb-prop-range"
+              min={0}
+              max={24}
+              step={1}
+              value={layer.strokeWidth}
+              onPointerDown={onSliderStart}
+              onPointerUp={onSliderEnd}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const strokeWidth = Number(e.target.value);
+                onSliderChange((rec) => updateStyle({ strokeWidth }, { strokeWidth }, rec));
+              }}
+            />
+          </div>
+        </SectionBox>
+
+        {/* Drop Shadow */}
+        <SectionBox
+          title="Drop Shadow"
+          enabled={layer.shadowEnabled}
+          onToggleEnabled={(shadowEnabled) =>
+            updateStyle({ shadowEnabled }, { shadowEnabled })
+          }
+        >
+          <ColorControl
+            ariaLabel="Shadow Color"
+            value={parsedShadow.hex}
+            showDots={false}
+            onChange={(hex) => {
+              const shadowColor = formatRgba(hex, parsedShadow.alpha);
+              updateStyle({ shadowColor }, { shadowColor });
+            }}
+          />
+          <div className="sb-prop-field">
+            <div className="sb-prop-lbl">
+              <span>Shadow Opacity</span>
+              <span className="mono">{Math.round(parsedShadow.alpha * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              className="studio-range sb-prop-range"
+              min={0.05}
+              max={1}
+              step={0.05}
+              value={parsedShadow.alpha}
+              onPointerDown={onSliderStart}
+              onPointerUp={onSliderEnd}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const shadowColor = formatRgba(parsedShadow.hex, Number(e.target.value));
+                onSliderChange((rec) => updateStyle({ shadowColor }, { shadowColor }, rec));
+              }}
+            />
+          </div>
+          <div className="sb-prop-field">
+            <div className="sb-prop-lbl">
+              <span>Blur</span>
+              <span className="mono">{layer.shadowBlur}px</span>
+            </div>
+            <input
+              type="range"
+              className="studio-range sb-prop-range"
+              min={0}
+              max={32}
+              step={1}
+              value={layer.shadowBlur}
+              onPointerDown={onSliderStart}
+              onPointerUp={onSliderEnd}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const shadowBlur = Number(e.target.value);
+                onSliderChange((rec) => updateStyle({ shadowBlur }, { shadowBlur }, rec));
+              }}
+            />
+          </div>
+          <div className="sb-prop-grid2">
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Offset X</span>
+              <StudioStepper
+                compact
+                value={layer.shadowX}
+                min={-24}
+                max={24}
+                step={1}
+                suffix="px"
+                onChange={(shadowX) => updateStyle({ shadowX }, { shadowOffsetX: shadowX })}
+              />
+            </div>
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Offset Y</span>
+              <StudioStepper
+                compact
+                value={layer.shadowY}
+                min={-24}
+                max={24}
+                step={1}
+                suffix="px"
+                onChange={(shadowY) => updateStyle({ shadowY }, { shadowOffsetY: shadowY })}
+              />
+            </div>
+          </div>
+        </SectionBox>
+
+        {/* Background Pill */}
+        <SectionBox
+          title="Background Pill"
+          enabled={layer.bgEnabled}
+          onToggleEnabled={(bgEnabled) => updateStyle({ bgEnabled }, { bgEnabled })}
+        >
+          <ColorControl
+            ariaLabel="Background Pill Color"
+            value={layer.bgColor}
+            showDots={false}
+            onChange={(bgColor) => updateStyle({ bgColor }, { bgColor })}
+          />
+          <div className="sb-prop-field">
+            <div className="sb-prop-lbl">
+              <span>Pill Opacity</span>
+              <span className="mono">{Math.round(layer.bgOpacity * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              className="studio-range sb-prop-range"
+              min={0.05}
+              max={1}
+              step={0.05}
+              value={layer.bgOpacity}
+              onPointerDown={onSliderStart}
+              onPointerUp={onSliderEnd}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const bgOpacity = Number(e.target.value);
+                onSliderChange((rec) => updateStyle({ bgOpacity }, { bgOpacity }, rec));
+              }}
+            />
+          </div>
+          <div className="sb-prop-grid2">
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Pad X</span>
+              <StudioStepper
+                compact
+                value={layer.bgPaddingX}
+                min={0}
+                max={64}
+                step={2}
+                suffix="px"
+                onChange={(bgPaddingX) => updateStyle({ bgPaddingX }, { bgPaddingX })}
+              />
+            </div>
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Pad Y</span>
+              <StudioStepper
+                compact
+                value={layer.bgPaddingY}
+                min={0}
+                max={48}
+                step={2}
+                suffix="px"
+                onChange={(bgPaddingY) => updateStyle({ bgPaddingY }, { bgPaddingY })}
+              />
+            </div>
+          </div>
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Corner Radius</span>
+            <StudioStepper
+              compact
+              value={layer.bgRadius}
               min={0}
               max={48}
               step={2}
               suffix="px"
-              onChange={(bgPaddingY) => onUpdate({ bgPaddingY })}
+              onChange={(bgRadius) => updateStyle({ bgRadius }, { bgRadius })}
             />
           </div>
-        </div>
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Corner Radius</span>
-          <StudioStepper
-            compact
-            value={layer.bgRadius}
-            min={0}
-            max={48}
-            step={2}
-            suffix="px"
-            onChange={(bgRadius) => onUpdate({ bgRadius })}
-          />
-        </div>
-      </SectionBox>
+        </SectionBox>
 
-      {/* Transform, Opacity & Rotation */}
-      <SectionBox title="Opacity & Transform" defaultOpen>
-        <div className="sb-prop-field">
-          <div className="sb-prop-lbl">
-            <span>Opacity</span>
-            <span className="mono">{Math.round(layer.opacity * 100)}%</span>
+        {/* Opacity, Transform & Timing */}
+        <SectionBox title="Opacity & Transform" defaultOpen>
+          <div className="sb-prop-field">
+            <div className="sb-prop-lbl">
+              <span>Opacity</span>
+              <span className="mono">{Math.round(layer.opacity * 100)}%</span>
+            </div>
+            <input
+              type="range"
+              className="studio-range sb-prop-range"
+              min={0}
+              max={1}
+              step={0.02}
+              value={layer.opacity}
+              onPointerDown={onSliderStart}
+              onPointerUp={onSliderEnd}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const opacity = Number(e.target.value);
+                onSliderChange((rec) => onUpdate({ opacity }, rec));
+              }}
+            />
           </div>
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            min={0}
-            max={1}
-            step={0.02}
-            value={layer.opacity}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) => onUpdate({ opacity: Number(e.target.value) }, false)}
+          <div className="sb-prop-grid2">
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Rotation</span>
+              <StudioStepper
+                compact
+                value={layer.rotationDeg}
+                min={-180}
+                max={180}
+                step={5}
+                suffix="°"
+                onChange={(rotationDeg) => onUpdate({ rotationDeg })}
+              />
+            </div>
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Wrap Width</span>
+              <StudioStepper
+                compact
+                value={layer.width}
+                min={80}
+                max={CANVAS_SIZE}
+                step={8}
+                suffix="px"
+                onChange={(width) => onUpdate({ width })}
+              />
+            </div>
+          </div>
+          <LayerTimingControls
+            startSec={layer.startSec}
+            endSec={layer.endSec}
+            durationSec={durationSec}
+            onChange={(patch) => onUpdate(patch)}
           />
-        </div>
-        <div className="sb-prop-grid2">
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Rotation</span>
-            <StudioStepper
-              compact
-              value={layer.rotationDeg}
-              min={-180}
-              max={180}
-              step={5}
-              suffix="°"
-              onChange={(rotationDeg) => onUpdate({ rotationDeg })}
-            />
-          </div>
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Wrap Width</span>
-            <StudioStepper
-              compact
-              value={layer.width}
-              min={80}
-              max={CANVAS_SIZE}
-              step={8}
-              suffix="px"
-              onChange={(width) => onUpdate({ width })}
-            />
-          </div>
-        </div>
-        <LayerTimingControls
-          startSec={layer.startSec}
-          endSec={layer.endSec}
-          durationSec={durationSec}
-          onChange={(patch) => onUpdate(patch)}
-        />
-      </SectionBox>
+        </SectionBox>
+      </div>
     </>
   );
 }
@@ -1619,14 +1992,17 @@ function ShapeInspector({
   onUpdate,
   onSliderStart,
   onSliderEnd,
+  onSliderChange,
 }: {
   layer: ShapeLayer;
   durationSec: number;
   onUpdate: (patch: Partial<ShapeLayer>, recordHistory?: boolean) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
+  onSliderChange: (apply: (recordHistory: boolean) => void) => void;
 }) {
-  const isLineLike = layer.shape === 'line' || layer.shape === 'arrow';
+  // #23: Only 'line' has no fill area; expose Fill for 'arrow' (arrowhead fill) and clear fillEnabled on 'line'
+  const hideFill = layer.shape === 'line';
 
   return (
     <>
@@ -1641,7 +2017,9 @@ function ShapeInspector({
               onClick={() =>
                 onUpdate({
                   shape: opt.kind,
-                  cornerRadius: opt.kind === 'rounded-rect' && layer.cornerRadius === 0 ? 24 : layer.cornerRadius,
+                  ...(opt.kind === 'line' ? { fillEnabled: false } : {}),
+                  cornerRadius:
+                    opt.kind === 'rounded-rect' && layer.cornerRadius === 0 ? 24 : layer.cornerRadius,
                 })
               }
             >
@@ -1652,11 +2030,10 @@ function ShapeInspector({
         </div>
       </div>
 
-      {/* Fill Color + Transparent Fill Toggle */}
-      {!isLineLike && (
+      {!hideFill && (
         <div className="sb-prop-field">
           <div className="sb-prop-lbl">
-            <span>Fill</span>
+            <span>{layer.shape === 'arrow' ? 'Arrowhead Fill' : 'Fill'}</span>
             <label className="sb-prop-toggle">
               <input
                 type="checkbox"
@@ -1676,159 +2053,172 @@ function ShapeInspector({
         </div>
       )}
 
-      {/* Stroke Color & Width */}
-      <SectionBox
-        title="Stroke"
-        enabled={layer.strokeEnabled}
-        onToggleEnabled={(strokeEnabled) => onUpdate({ strokeEnabled })}
-        defaultOpen
-      >
-        <ColorControl
-          ariaLabel="Shape Stroke Color"
-          value={layer.strokeColor}
-          showDots={false}
-          onChange={(strokeColor) => onUpdate({ strokeColor })}
-        />
-        <div className="sb-prop-row">
-          <div className="sb-prop-field" style={{ flex: 1 }}>
+      <div className="sb-prop-cards-grid">
+        <SectionBox
+          title="Stroke"
+          enabled={layer.strokeEnabled}
+          onToggleEnabled={(strokeEnabled) => onUpdate({ strokeEnabled })}
+          defaultOpen
+        >
+          <ColorControl
+            ariaLabel="Shape Stroke Color"
+            value={layer.strokeColor}
+            showDots={false}
+            onChange={(strokeColor) => onUpdate({ strokeColor })}
+          />
+          <div className="sb-prop-row">
+            <div className="sb-prop-field" style={{ flex: 1 }}>
+              <div className="sb-prop-lbl">
+                <span>Width</span>
+                <span className="mono">{layer.strokeWidth}px</span>
+              </div>
+              <input
+                type="range"
+                className="studio-range sb-prop-range"
+                min={1}
+                max={32}
+                step={1}
+                value={layer.strokeWidth}
+                onPointerDown={onSliderStart}
+                onPointerUp={onSliderEnd}
+                onPointerCancel={onSliderEnd}
+                onBlur={onSliderEnd}
+                onChange={(e) => {
+                  const strokeWidth = Number(e.target.value);
+                  onSliderChange((rec) => onUpdate({ strokeWidth }, rec));
+                }}
+              />
+            </div>
+            <label className="sb-prop-toggle" style={{ paddingTop: 12 }}>
+              <input
+                type="checkbox"
+                checked={layer.dashed}
+                onChange={(e) => onUpdate({ dashed: e.target.checked })}
+              />
+              <span>Dashed</span>
+            </label>
+          </div>
+        </SectionBox>
+
+        <SectionBox title="Transform & Timing" defaultOpen>
+          {(layer.shape === 'rounded-rect' || layer.shape === 'rect') && (
+            <div className="sb-prop-field">
+              <div className="sb-prop-lbl">
+                <span>Corner Radius</span>
+                <span className="mono">{layer.cornerRadius}px</span>
+              </div>
+              <input
+                type="range"
+                className="studio-range sb-prop-range"
+                min={0}
+                max={120}
+                step={2}
+                value={layer.cornerRadius}
+                onPointerDown={onSliderStart}
+                onPointerUp={onSliderEnd}
+                onPointerCancel={onSliderEnd}
+                onBlur={onSliderEnd}
+                onChange={(e) => {
+                  const cornerRadius = Number(e.target.value);
+                  onSliderChange((rec) =>
+                    onUpdate(
+                      {
+                        cornerRadius,
+                        shape: cornerRadius > 0 ? 'rounded-rect' : 'rect',
+                      },
+                      rec,
+                    ),
+                  );
+                }}
+              />
+            </div>
+          )}
+
+          {(layer.shape === 'star' || layer.shape === 'badge') && (
+            <div className="sb-prop-grid2">
+              <div className="sb-prop-field">
+                <span className="sb-prop-lbl">Points</span>
+                <StudioStepper
+                  compact
+                  value={layer.starPoints}
+                  min={3}
+                  max={24}
+                  step={1}
+                  onChange={(starPoints) => onUpdate({ starPoints })}
+                />
+              </div>
+              <div className="sb-prop-field">
+                <span className="sb-prop-lbl">Inner Ratio</span>
+                <StudioStepper
+                  compact
+                  value={layer.innerRatio}
+                  min={0.2}
+                  max={0.9}
+                  step={0.05}
+                  decimals={2}
+                  onChange={(innerRatio) => onUpdate({ innerRatio })}
+                />
+              </div>
+            </div>
+          )}
+
+          <div className="sb-prop-field">
             <div className="sb-prop-lbl">
-              <span>Width</span>
-              <span className="mono">{layer.strokeWidth}px</span>
+              <span>Opacity</span>
+              <span className="mono">{Math.round(layer.opacity * 100)}%</span>
             </div>
             <input
               type="range"
               className="studio-range sb-prop-range"
-              min={1}
-              max={32}
-              step={1}
-              value={layer.strokeWidth}
+              min={0}
+              max={1}
+              step={0.02}
+              value={layer.opacity}
               onPointerDown={onSliderStart}
               onPointerUp={onSliderEnd}
-              onChange={(e) => onUpdate({ strokeWidth: Number(e.target.value) }, false)}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const opacity = Number(e.target.value);
+                onSliderChange((rec) => onUpdate({ opacity }, rec));
+              }}
             />
           </div>
-          <label className="sb-prop-toggle" style={{ paddingTop: 12 }}>
-            <input
-              type="checkbox"
-              checked={layer.dashed}
-              onChange={(e) => onUpdate({ dashed: e.target.checked })}
-            />
-            <span>Dashed</span>
-          </label>
-        </div>
-      </SectionBox>
 
-      {/* Corner Radius for Rect / Rounded Rect */}
-      {(layer.shape === 'rounded-rect' || layer.shape === 'rect') && (
-        <div className="sb-prop-field">
-          <div className="sb-prop-lbl">
-            <span>Corner Radius</span>
-            <span className="mono">{layer.cornerRadius}px</span>
+          <div className="sb-prop-grid2">
+            <div className="sb-prop-field">
+              <span className="sb-prop-lbl">Rotation</span>
+              <StudioStepper
+                compact
+                value={layer.rotationDeg}
+                min={-180}
+                max={180}
+                step={5}
+                suffix="°"
+                onChange={(rotationDeg) => onUpdate({ rotationDeg })}
+              />
+            </div>
+            <div className="sb-prop-field" style={{ justifyContent: 'flex-end' }}>
+              <button
+                type="button"
+                className="sb-prop-btn"
+                style={{ width: '100%' }}
+                onClick={() => onUpdate({ x: CANVAS_SIZE / 2, y: CANVAS_SIZE / 2 })}
+              >
+                <AlignHorizontalJustifyCenter size={13} />
+                <span>Center</span>
+              </button>
+            </div>
           </div>
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            min={0}
-            max={120}
-            step={2}
-            value={layer.cornerRadius}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) =>
-              onUpdate(
-                {
-                  cornerRadius: Number(e.target.value),
-                  shape: Number(e.target.value) > 0 ? 'rounded-rect' : 'rect',
-                },
-                false,
-              )
-            }
+
+          <LayerTimingControls
+            startSec={layer.startSec}
+            endSec={layer.endSec}
+            durationSec={durationSec}
+            onChange={(patch) => onUpdate(patch)}
           />
-        </div>
-      )}
-
-      {/* Star / Badge Points */}
-      {(layer.shape === 'star' || layer.shape === 'badge') && (
-        <div className="sb-prop-grid2">
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Points</span>
-            <StudioStepper
-              compact
-              value={layer.starPoints}
-              min={3}
-              max={24}
-              step={1}
-              onChange={(starPoints) => onUpdate({ starPoints })}
-            />
-          </div>
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Inner Ratio</span>
-            <StudioStepper
-              compact
-              value={layer.innerRatio}
-              min={0.2}
-              max={0.9}
-              step={0.05}
-              decimals={2}
-              onChange={(innerRatio) => onUpdate({ innerRatio })}
-            />
-          </div>
-        </div>
-      )}
-
-      {/* Opacity, Rotation, Center */}
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Opacity</span>
-          <span className="mono">{Math.round(layer.opacity * 100)}%</span>
-        </div>
-        <input
-          type="range"
-          className="studio-range sb-prop-range"
-          min={0}
-          max={1}
-          step={0.02}
-          value={layer.opacity}
-          onPointerDown={onSliderStart}
-          onPointerUp={onSliderEnd}
-          onChange={(e) => onUpdate({ opacity: Number(e.target.value) }, false)}
-        />
+        </SectionBox>
       </div>
-
-      <div className="sb-prop-grid2">
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Rotation</span>
-          <StudioStepper
-            compact
-            value={layer.rotationDeg}
-            min={-180}
-            max={180}
-            step={5}
-            suffix="°"
-            onChange={(rotationDeg) => onUpdate({ rotationDeg })}
-          />
-        </div>
-        <div className="sb-prop-field" style={{ justifyContent: 'flex-end' }}>
-          <button
-            type="button"
-            className="sb-prop-btn"
-            style={{ width: '100%' }}
-            onClick={() => onUpdate({ x: CANVAS_SIZE / 2, y: CANVAS_SIZE / 2 })}
-          >
-            <AlignHorizontalJustifyCenter size={13} />
-            <span>Center</span>
-          </button>
-        </div>
-      </div>
-
-      <SectionBox title="Timing">
-        <LayerTimingControls
-          startSec={layer.startSec}
-          endSec={layer.endSec}
-          durationSec={durationSec}
-          onChange={(patch) => onUpdate(patch)}
-        />
-      </SectionBox>
     </>
   );
 }
@@ -1843,6 +2233,7 @@ function FreehandInspector({
   onDelete,
   onSliderStart,
   onSliderEnd,
+  onSliderChange,
 }: {
   layer: FreehandLayer;
   durationSec: number;
@@ -1850,6 +2241,7 @@ function FreehandInspector({
   onDelete: () => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
+  onSliderChange: (apply: (recordHistory: boolean) => void) => void;
 }) {
   return (
     <>
@@ -1862,40 +2254,52 @@ function FreehandInspector({
         />
       </div>
 
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Brush Width</span>
-          <span className="mono">{layer.strokeWidth}px</span>
+      <div className="sb-prop-primary-grid">
+        <div className="sb-prop-field">
+          <div className="sb-prop-lbl">
+            <span>Brush Width</span>
+            <span className="mono">{layer.strokeWidth}px</span>
+          </div>
+          <input
+            type="range"
+            className="studio-range sb-prop-range"
+            min={1}
+            max={48}
+            step={1}
+            value={layer.strokeWidth}
+            onPointerDown={onSliderStart}
+            onPointerUp={onSliderEnd}
+            onPointerCancel={onSliderEnd}
+            onBlur={onSliderEnd}
+            onChange={(e) => {
+              const strokeWidth = Number(e.target.value);
+              onSliderChange((rec) => onUpdate({ strokeWidth }, rec));
+            }}
+          />
         </div>
-        <input
-          type="range"
-          className="studio-range sb-prop-range"
-          min={1}
-          max={48}
-          step={1}
-          value={layer.strokeWidth}
-          onPointerDown={onSliderStart}
-          onPointerUp={onSliderEnd}
-          onChange={(e) => onUpdate({ strokeWidth: Number(e.target.value) }, false)}
-        />
-      </div>
 
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Opacity</span>
-          <span className="mono">{Math.round(layer.opacity * 100)}%</span>
+        <div className="sb-prop-field">
+          <div className="sb-prop-lbl">
+            <span>Opacity</span>
+            <span className="mono">{Math.round(layer.opacity * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            className="studio-range sb-prop-range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={layer.opacity}
+            onPointerDown={onSliderStart}
+            onPointerUp={onSliderEnd}
+            onPointerCancel={onSliderEnd}
+            onBlur={onSliderEnd}
+            onChange={(e) => {
+              const opacity = Number(e.target.value);
+              onSliderChange((rec) => onUpdate({ opacity }, rec));
+            }}
+          />
         </div>
-        <input
-          type="range"
-          className="studio-range sb-prop-range"
-          min={0}
-          max={1}
-          step={0.02}
-          value={layer.opacity}
-          onPointerDown={onSliderStart}
-          onPointerUp={onSliderEnd}
-          onChange={(e) => onUpdate({ opacity: Number(e.target.value) }, false)}
-        />
       </div>
 
       <div className="sb-prop-grid2">
@@ -1978,6 +2382,7 @@ function ImageInspector({
   onUpdate,
   onSliderStart,
   onSliderEnd,
+  onSliderChange,
 }: {
   layer: ImageLayer;
   asset: { width: number; height: number } | null;
@@ -1985,6 +2390,7 @@ function ImageInspector({
   onUpdate: (patch: Partial<ImageLayer>, recordHistory?: boolean) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
+  onSliderChange: (apply: (recordHistory: boolean) => void) => void;
 }) {
   const aspect =
     asset && asset.width > 0 && asset.height > 0
@@ -2023,97 +2429,114 @@ function ImageInspector({
 
   return (
     <>
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Opacity</span>
-          <span className="mono">{Math.round(layer.opacity * 100)}%</span>
-        </div>
-        <input
-          type="range"
-          className="studio-range sb-prop-range"
-          min={0}
-          max={1}
-          step={0.02}
-          value={layer.opacity}
-          onPointerDown={onSliderStart}
-          onPointerUp={onSliderEnd}
-          onChange={(e) => onUpdate({ opacity: Number(e.target.value) }, false)}
-        />
-      </div>
-
-      <div className="sb-prop-grid2">
+      <div className="sb-prop-primary-grid">
         <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Rotation</span>
-          <StudioStepper
-            compact
-            value={layer.rotationDeg}
-            min={-180}
-            max={180}
-            step={5}
-            suffix="°"
-            onChange={(rotationDeg) => onUpdate({ rotationDeg })}
+          <div className="sb-prop-lbl">
+            <span>Opacity</span>
+            <span className="mono">{Math.round(layer.opacity * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            className="studio-range sb-prop-range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={layer.opacity}
+            onPointerDown={onSliderStart}
+            onPointerUp={onSliderEnd}
+            onPointerCancel={onSliderEnd}
+            onBlur={onSliderEnd}
+            onChange={(e) => {
+              const opacity = Number(e.target.value);
+              onSliderChange((rec) => onUpdate({ opacity }, rec));
+            }}
           />
         </div>
+
         <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Flip</span>
+          <div className="sb-prop-lbl">
+            <span>Corner Radius</span>
+            <span className="mono">{layer.circleCrop ? 'Circle' : `${layer.cornerRadius}px`}</span>
+          </div>
+          <input
+            type="range"
+            className="studio-range sb-prop-range"
+            min={0}
+            max={256}
+            step={4}
+            disabled={layer.circleCrop}
+            value={layer.cornerRadius}
+            onPointerDown={onSliderStart}
+            onPointerUp={onSliderEnd}
+            onPointerCancel={onSliderEnd}
+            onBlur={onSliderEnd}
+            onChange={(e) => {
+              const cornerRadius = Number(e.target.value);
+              onSliderChange((rec) => onUpdate({ cornerRadius }, rec));
+            }}
+          />
+        </div>
+
+        <div className="sb-prop-grid2">
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Rotation</span>
+            <StudioStepper
+              compact
+              value={layer.rotationDeg}
+              min={-180}
+              max={180}
+              step={5}
+              suffix="°"
+              onChange={(rotationDeg) => onUpdate({ rotationDeg })}
+            />
+          </div>
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Flip</span>
+            <div className="sb-prop-row">
+              <button
+                type="button"
+                className={`sb-prop-btn${layer.flipH ? ' active' : ''}`}
+                style={{ flex: 1 }}
+                title="Flip Horizontal"
+                onClick={() => onUpdate({ flipH: !layer.flipH })}
+              >
+                <FlipHorizontal2 size={13} />
+              </button>
+              <button
+                type="button"
+                className={`sb-prop-btn${layer.flipV ? ' active' : ''}`}
+                style={{ flex: 1 }}
+                title="Flip Vertical"
+                onClick={() => onUpdate({ flipV: !layer.flipV })}
+              >
+                <FlipVertical2 size={13} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Transform Presets</span>
           <div className="sb-prop-row">
-            <button
-              type="button"
-              className={`sb-prop-btn${layer.flipH ? ' active' : ''}`}
-              style={{ flex: 1 }}
-              title="Flip Horizontal"
-              onClick={() => onUpdate({ flipH: !layer.flipH })}
-            >
-              <FlipHorizontal2 size={13} />
+            <button type="button" className="sb-prop-btn" style={{ flex: 1 }} onClick={fitCanvas}>
+              <Minimize2 size={12} />
+              <span>Fit</span>
+            </button>
+            <button type="button" className="sb-prop-btn" style={{ flex: 1 }} onClick={fillCanvas}>
+              <Maximize2 size={12} />
+              <span>Fill</span>
             </button>
             <button
               type="button"
-              className={`sb-prop-btn${layer.flipV ? ' active' : ''}`}
+              className="sb-prop-btn"
               style={{ flex: 1 }}
-              title="Flip Vertical"
-              onClick={() => onUpdate({ flipV: !layer.flipV })}
+              onClick={resetTransform}
             >
-              <FlipVertical2 size={13} />
+              <RotateCcw size={12} />
+              <span>Reset</span>
             </button>
           </div>
         </div>
-      </div>
-
-      <div className="sb-prop-field">
-        <span className="sb-prop-lbl">Transform Presets</span>
-        <div className="sb-prop-row">
-          <button type="button" className="sb-prop-btn" style={{ flex: 1 }} onClick={fitCanvas}>
-            <Minimize2 size={12} />
-            <span>Fit</span>
-          </button>
-          <button type="button" className="sb-prop-btn" style={{ flex: 1 }} onClick={fillCanvas}>
-            <Maximize2 size={12} />
-            <span>Fill</span>
-          </button>
-          <button type="button" className="sb-prop-btn" style={{ flex: 1 }} onClick={resetTransform}>
-            <RotateCcw size={12} />
-            <span>Reset</span>
-          </button>
-        </div>
-      </div>
-
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Corner Radius</span>
-          <span className="mono">{layer.circleCrop ? 'Circle' : `${layer.cornerRadius}px`}</span>
-        </div>
-        <input
-          type="range"
-          className="studio-range sb-prop-range"
-          min={0}
-          max={256}
-          step={4}
-          disabled={layer.circleCrop}
-          value={layer.cornerRadius}
-          onPointerDown={onSliderStart}
-          onPointerUp={onSliderEnd}
-          onChange={(e) => onUpdate({ cornerRadius: Number(e.target.value) }, false)}
-        />
       </div>
 
       <div className="sb-prop-row">
@@ -2148,215 +2571,281 @@ function ImageInspector({
 }
 
 // ===========================================================================
-// 5. Video Layer Inspector (with Transparent Corner Masking!)
+// 5. Video Layer Inspector (with Transparent Corner Masking & Multi-Video Timing!)
 // ===========================================================================
 function VideoInspector({
   layer,
+  asset,
+  timelineInSec,
+  timelineSpeed,
+  durationSec,
+  isMultiVideo,
   onUpdate,
   onSliderStart,
   onSliderEnd,
+  onSliderChange,
 }: {
   layer: VideoLayer;
+  asset: { durationSec: number | null } | null;
+  timelineInSec: number;
+  timelineSpeed: number;
+  durationSec: number;
+  isMultiVideo: boolean;
   onUpdate: (patch: Partial<VideoLayer>, recordHistory?: boolean) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
+  onSliderChange: (apply: (recordHistory: boolean) => void) => void;
 }) {
+  // #23: Cap Source In to the actual asset duration and show effective timeline fallback
+  const maxSourceIn = Math.max(0, Number(((asset?.durationSec ?? durationSec) - 0.1).toFixed(2)));
+  const effectiveSourceIn = clamp(layer.sourceInSec ?? timelineInSec, 0, Math.max(0, maxSourceIn));
+  const effectiveSpeed = layer.speed ?? timelineSpeed;
+
   return (
     <>
-      {/* Zoom Slider + Stepper */}
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Zoom / Crop</span>
-          <span className="mono">{layer.zoom.toFixed(2)}x</span>
-        </div>
-        <div className="sb-prop-row">
-          <input
-            type="range"
-            className="studio-range sb-prop-range"
-            style={{ flex: '1 1 0', minWidth: 0, width: 'auto' }}
-            min={0.5}
-            max={4.0}
-            step={0.02}
-            value={layer.zoom}
-            onPointerDown={onSliderStart}
-            onPointerUp={onSliderEnd}
-            onChange={(e) => onUpdate({ zoom: Number(e.target.value) }, false)}
-          />
-          <div style={{ width: 82 }}>
-            <StudioStepper
-              compact
-              ariaLabel="Video Zoom"
-              value={layer.zoom}
-              min={0.25}
-              max={5.0}
-              step={0.05}
-              decimals={2}
-              suffix="x"
-              onChange={(zoom) => onUpdate({ zoom })}
-            />
+      <div className="sb-prop-primary-grid">
+        {/* Zoom Slider + Stepper */}
+        <div className="sb-prop-field sb-prop-span2">
+          <div className="sb-prop-lbl">
+            <span>Zoom / Crop</span>
+            <span className="mono">{layer.zoom.toFixed(2)}x</span>
           </div>
-        </div>
-      </div>
-
-      {/* Pan X / Pan Y + Reset */}
-      <div className="sb-prop-grid2">
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Pan X</span>
-          <StudioStepper
-            compact
-            value={Math.round(layer.panX)}
-            min={-512}
-            max={512}
-            step={4}
-            suffix="px"
-            onChange={(panX) => onUpdate({ panX })}
-          />
-        </div>
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Pan Y</span>
-          <StudioStepper
-            compact
-            value={Math.round(layer.panY)}
-            min={-512}
-            max={512}
-            step={4}
-            suffix="px"
-            onChange={(panY) => onUpdate({ panY })}
-          />
-        </div>
-      </div>
-
-      <button
-        type="button"
-        className="sb-prop-btn"
-        onClick={() => onUpdate({ panX: 0, panY: 0, zoom: 1, rotationDeg: 0 })}
-      >
-        <RotateCcw size={12} />
-        <span>Reset Pan, Zoom &amp; Rotation</span>
-      </button>
-
-      {/* Rotation + Flip H/V */}
-      <div className="sb-prop-grid2">
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Rotation</span>
           <div className="sb-prop-row">
-            <div style={{ flex: 1 }}>
-              <StudioStepper
-                compact
-                value={layer.rotationDeg}
-                min={-180}
-                max={180}
-                step={5}
-                suffix="°"
-                onChange={(rotationDeg) => onUpdate({ rotationDeg })}
-              />
-            </div>
-            <button
-              type="button"
-              className="sb-prop-btn"
-              style={{ padding: '0 6px' }}
-              title="Rotate +90°"
-              onClick={() => {
-                const next = ((layer.rotationDeg + 90 + 180) % 360) - 180;
-                onUpdate({ rotationDeg: next });
-              }}
-            >
-              <RotateCw size={12} />
-            </button>
-          </div>
-        </div>
-
-        <div className="sb-prop-field">
-          <span className="sb-prop-lbl">Flip</span>
-          <div className="sb-prop-row">
-            <button
-              type="button"
-              className={`sb-prop-btn${layer.flipH ? ' active' : ''}`}
-              style={{ flex: 1 }}
-              title="Flip Horizontal"
-              onClick={() => onUpdate({ flipH: !layer.flipH })}
-            >
-              <FlipHorizontal2 size={13} />
-            </button>
-            <button
-              type="button"
-              className={`sb-prop-btn${layer.flipV ? ' active' : ''}`}
-              style={{ flex: 1 }}
-              title="Flip Vertical"
-              onClick={() => onUpdate({ flipV: !layer.flipV })}
-            >
-              <FlipVertical2 size={13} />
-            </button>
-          </div>
-        </div>
-      </div>
-
-      {/* Opacity */}
-      <div className="sb-prop-field">
-        <div className="sb-prop-lbl">
-          <span>Opacity</span>
-          <span className="mono">{Math.round(layer.opacity * 100)}%</span>
-        </div>
-        <input
-          type="range"
-          className="studio-range sb-prop-range"
-          min={0}
-          max={1}
-          step={0.02}
-          value={layer.opacity}
-          onPointerDown={onSliderStart}
-          onPointerUp={onSliderEnd}
-          onChange={(e) => onUpdate({ opacity: Number(e.target.value) }, false)}
-        />
-      </div>
-
-      {/* Video Alpha Mask Selector (None / Rounded / Circle) */}
-      <SectionBox title="Alpha Sticker Mask" defaultOpen>
-        <div className="sb-prop-seg" role="group" aria-label="Video mask">
-          {(
-            [
-              { kind: 'none', label: 'None' },
-              { kind: 'rounded', label: 'Rounded' },
-              { kind: 'circle', label: 'Circle' },
-            ] as Array<{ kind: VideoMaskKind; label: string }>
-          ).map((m) => (
-            <button
-              key={m.kind}
-              type="button"
-              className={`sb-prop-seg-btn${layer.maskKind === m.kind ? ' active' : ''}`}
-              onClick={() => onUpdate({ maskKind: m.kind })}
-            >
-              {m.label}
-            </button>
-          ))}
-        </div>
-
-        {layer.maskKind === 'rounded' && (
-          <div className="sb-prop-field">
-            <div className="sb-prop-lbl">
-              <span>Corner Radius</span>
-              <span className="mono">{layer.maskRadiusPx}px</span>
-            </div>
             <input
               type="range"
               className="studio-range sb-prop-range"
-              min={8}
-              max={240}
-              step={4}
-              value={layer.maskRadiusPx}
+              style={{ flex: '1 1 0', minWidth: 0, width: 'auto' }}
+              min={0.5}
+              max={4.0}
+              step={0.02}
+              value={layer.zoom}
               onPointerDown={onSliderStart}
               onPointerUp={onSliderEnd}
-              onChange={(e) => onUpdate({ maskRadiusPx: Number(e.target.value) }, false)}
+              onPointerCancel={onSliderEnd}
+              onBlur={onSliderEnd}
+              onChange={(e) => {
+                const zoom = Number(e.target.value);
+                onSliderChange((rec) => onUpdate({ zoom }, rec));
+              }}
+            />
+            <div style={{ width: 82 }}>
+              <StudioStepper
+                compact
+                ariaLabel="Video Zoom"
+                value={layer.zoom}
+                min={0.25}
+                max={5.0}
+                step={0.05}
+                decimals={2}
+                suffix="x"
+                onChange={(zoom) => onUpdate({ zoom })}
+              />
+            </div>
+          </div>
+        </div>
+
+        {/* Pan X / Pan Y */}
+        <div className="sb-prop-grid2">
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Pan X</span>
+            <StudioStepper
+              compact
+              value={Math.round(layer.panX)}
+              min={-512}
+              max={512}
+              step={4}
+              suffix="px"
+              onChange={(panX) => onUpdate({ panX })}
             />
           </div>
-        )}
-
-        <div style={{ fontSize: 10.5, color: 'var(--ink-muted, #635F56)', lineHeight: 1.35 }}>
-          {layer.maskKind === 'none'
-            ? 'Square 512×512 frame (opaque VP9 — maximum sharpness).'
-            : 'Exports crisp antialiased transparent corners (VP9 yuva420p).'}
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Pan Y</span>
+            <StudioStepper
+              compact
+              value={Math.round(layer.panY)}
+              min={-512}
+              max={512}
+              step={4}
+              suffix="px"
+              onChange={(panY) => onUpdate({ panY })}
+            />
+          </div>
         </div>
-      </SectionBox>
+
+        {/* Rotation + Flip H/V */}
+        <div className="sb-prop-grid2">
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Rotation</span>
+            <div className="sb-prop-row">
+              <div style={{ flex: 1 }}>
+                <StudioStepper
+                  compact
+                  value={layer.rotationDeg}
+                  min={-180}
+                  max={180}
+                  step={5}
+                  suffix="°"
+                  onChange={(rotationDeg) => onUpdate({ rotationDeg })}
+                />
+              </div>
+              <button
+                type="button"
+                className="sb-prop-btn"
+                style={{ padding: '0 6px' }}
+                title="Rotate +90°"
+                onClick={() => {
+                  const next = ((layer.rotationDeg + 90 + 180) % 360) - 180;
+                  onUpdate({ rotationDeg: next });
+                }}
+              >
+                <RotateCw size={12} />
+              </button>
+            </div>
+          </div>
+
+          <div className="sb-prop-field">
+            <span className="sb-prop-lbl">Flip</span>
+            <div className="sb-prop-row">
+              <button
+                type="button"
+                className={`sb-prop-btn${layer.flipH ? ' active' : ''}`}
+                style={{ flex: 1 }}
+                title="Flip Horizontal"
+                onClick={() => onUpdate({ flipH: !layer.flipH })}
+              >
+                <FlipHorizontal2 size={13} />
+              </button>
+              <button
+                type="button"
+                className={`sb-prop-btn${layer.flipV ? ' active' : ''}`}
+                style={{ flex: 1 }}
+                title="Flip Vertical"
+                onClick={() => onUpdate({ flipV: !layer.flipV })}
+              >
+                <FlipVertical2 size={13} />
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* Opacity */}
+        <div className="sb-prop-field sb-prop-span2">
+          <div className="sb-prop-lbl">
+            <span>Opacity</span>
+            <span className="mono">{Math.round(layer.opacity * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            className="studio-range sb-prop-range"
+            min={0}
+            max={1}
+            step={0.02}
+            value={layer.opacity}
+            onPointerDown={onSliderStart}
+            onPointerUp={onSliderEnd}
+            onPointerCancel={onSliderEnd}
+            onBlur={onSliderEnd}
+            onChange={(e) => {
+              const opacity = Number(e.target.value);
+              onSliderChange((rec) => onUpdate({ opacity }, rec));
+            }}
+          />
+        </div>
+      </div>
+
+      {/* Collapsible Video Cards */}
+      <div className="sb-prop-cards-grid">
+        <SectionBox title="Alpha Sticker Mask" defaultOpen>
+          <div className="sb-prop-seg" role="group" aria-label="Video mask">
+            {(
+              [
+                { kind: 'none', label: 'None' },
+                { kind: 'rounded', label: 'Rounded' },
+                { kind: 'circle', label: 'Circle' },
+              ] as Array<{ kind: VideoMaskKind; label: string }>
+            ).map((m) => (
+              <button
+                key={m.kind}
+                type="button"
+                className={`sb-prop-seg-btn${layer.maskKind === m.kind ? ' active' : ''}`}
+                onClick={() => onUpdate({ maskKind: m.kind })}
+              >
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {layer.maskKind === 'rounded' && (
+            <div className="sb-prop-field">
+              <div className="sb-prop-lbl">
+                <span>Corner Radius</span>
+                <span className="mono">{layer.maskRadiusPx}px</span>
+              </div>
+              <input
+                type="range"
+                className="studio-range sb-prop-range"
+                min={8}
+                max={240}
+                step={4}
+                value={layer.maskRadiusPx}
+                onPointerDown={onSliderStart}
+                onPointerUp={onSliderEnd}
+                onPointerCancel={onSliderEnd}
+                onBlur={onSliderEnd}
+                onChange={(e) => {
+                  const maskRadiusPx = Number(e.target.value);
+                  onSliderChange((rec) => onUpdate({ maskRadiusPx }, rec));
+                }}
+              />
+            </div>
+          )}
+
+          <div style={{ fontSize: 10.5, color: 'var(--ink-muted, #635F56)', lineHeight: 1.35 }}>
+            {layer.maskKind === 'none'
+              ? 'Square 512×512 frame (opaque VP9 — maximum sharpness).'
+              : 'Exports crisp antialiased transparent corners (VP9 yuva420p).'}
+          </div>
+        </SectionBox>
+
+        {isMultiVideo && (
+          <SectionBox title="Clip Timing & Speed" defaultOpen>
+            <LayerTimingControls
+              startSec={layer.startSec}
+              endSec={layer.endSec}
+              durationSec={durationSec}
+              onChange={(patch) => onUpdate(patch)}
+            />
+            <div className="sb-prop-grid2">
+              <div className="sb-prop-field">
+                <span className="sb-prop-lbl">Source In</span>
+                <StudioStepper
+                  compact
+                  value={effectiveSourceIn}
+                  min={0}
+                  max={maxSourceIn}
+                  step={0.1}
+                  decimals={2}
+                  suffix="s"
+                  onChange={(sourceInSec) => onUpdate({ sourceInSec })}
+                />
+              </div>
+              <div className="sb-prop-field">
+                <span className="sb-prop-lbl">Clip Speed</span>
+                <StudioStepper
+                  compact
+                  value={effectiveSpeed}
+                  min={0.25}
+                  max={8}
+                  step={0.05}
+                  decimals={2}
+                  suffix="x"
+                  onChange={(speed) => onUpdate({ speed })}
+                />
+              </div>
+            </div>
+          </SectionBox>
+        )}
+      </div>
     </>
   );
 }
@@ -2383,23 +2872,47 @@ function CanvasInspector({
 }) {
   return (
     <>
-      <div className="sb-prop-field">
-        <span className="sb-prop-lbl">Canvas Background</span>
-        <div className="sb-prop-seg" role="group" aria-label="Canvas background mode">
-          <button
-            type="button"
-            className={`sb-prop-seg-btn${canvasBg.mode === 'transparent' ? ' active' : ''}`}
-            onClick={() => onChangeBg({ mode: 'transparent' })}
-          >
-            Transparent Alpha
-          </button>
-          <button
-            type="button"
-            className={`sb-prop-seg-btn${canvasBg.mode === 'solid' ? ' active' : ''}`}
-            onClick={() => onChangeBg({ mode: 'solid' })}
-          >
-            Solid Color
-          </button>
+      <div className="sb-prop-primary-grid">
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Canvas Background</span>
+          <div className="sb-prop-seg" role="group" aria-label="Canvas background mode">
+            <button
+              type="button"
+              className={`sb-prop-seg-btn${canvasBg.mode === 'transparent' ? ' active' : ''}`}
+              onClick={() => onChangeBg({ mode: 'transparent' })}
+            >
+              Transparent Alpha
+            </button>
+            <button
+              type="button"
+              className={`sb-prop-seg-btn${canvasBg.mode === 'solid' ? ' active' : ''}`}
+              onClick={() => onChangeBg({ mode: 'solid' })}
+            >
+              Solid Color
+            </button>
+          </div>
+        </div>
+
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Preview Backdrop (Editor Only)</span>
+          <div className="sb-prop-seg" role="group" aria-label="Preview backdrop">
+            {(
+              [
+                { id: 'checker', label: 'Checker' },
+                { id: 'tg-light', label: 'TG Light' },
+                { id: 'tg-dark', label: 'TG Dark' },
+              ] as const
+            ).map((b) => (
+              <button
+                key={b.id}
+                type="button"
+                className={`sb-prop-seg-btn${canvasBg.previewBackdrop === b.id ? ' active' : ''}`}
+                onClick={() => onChangeBackdrop(b.id)}
+              >
+                {b.label}
+              </button>
+            ))}
+          </div>
         </div>
       </div>
 
@@ -2413,28 +2926,6 @@ function CanvasInspector({
           />
         </div>
       )}
-
-      <div className="sb-prop-field">
-        <span className="sb-prop-lbl">Preview Backdrop (Editor Only)</span>
-        <div className="sb-prop-seg" role="group" aria-label="Preview backdrop">
-          {(
-            [
-              { id: 'checker', label: 'Checker' },
-              { id: 'tg-light', label: 'TG Light' },
-              { id: 'tg-dark', label: 'TG Dark' },
-            ] as const
-          ).map((b) => (
-            <button
-              key={b.id}
-              type="button"
-              className={`sb-prop-seg-btn${canvasBg.previewBackdrop === b.id ? ' active' : ''}`}
-              onClick={() => onChangeBackdrop(b.id)}
-            >
-              {b.label}
-            </button>
-          ))}
-        </div>
-      </div>
 
       <div
         style={{

@@ -6,6 +6,7 @@ import { open as dialogOpen, save as dialogSave } from '@tauri-apps/plugin-dialo
 
 import {
   DEFAULT_APP_SETTINGS,
+  DEFAULT_TEXT_STYLE_DEFAULTS,
   type AppSettings,
   type BootstrapPayload,
   type ClearCacheResult,
@@ -24,6 +25,7 @@ import {
   type SaveProjectRequest,
   type SystemFontInfo,
   type TaskProgressEvent,
+  type TextStyleDefaults,
   type UpdateInfo,
 } from '../types';
 
@@ -119,6 +121,58 @@ function makeMockThumbDataUrl(label: string, accent = '#D32F2F'): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+export function sanitizeTextStyleDefaults(
+  raw?: Partial<TextStyleDefaults> | null,
+): TextStyleDefaults | null {
+  if (!raw || typeof raw !== 'object') return null;
+  return {
+    fontFamily: typeof raw.fontFamily === 'string' && raw.fontFamily.trim()
+      ? raw.fontFamily
+      : DEFAULT_TEXT_STYLE_DEFAULTS.fontFamily,
+    fontWeight: Number.isFinite(raw.fontWeight) ? Number(raw.fontWeight) : DEFAULT_TEXT_STYLE_DEFAULTS.fontWeight,
+    italic: typeof raw.italic === 'boolean' ? raw.italic : DEFAULT_TEXT_STYLE_DEFAULTS.italic,
+    fontSize: Number.isFinite(raw.fontSize) ? Number(raw.fontSize) : DEFAULT_TEXT_STYLE_DEFAULTS.fontSize,
+    lineHeight: Number.isFinite(raw.lineHeight) ? Number(raw.lineHeight) : DEFAULT_TEXT_STYLE_DEFAULTS.lineHeight,
+    color: typeof raw.color === 'string' && raw.color ? raw.color : DEFAULT_TEXT_STYLE_DEFAULTS.color,
+    align: raw.align === 'left' || raw.align === 'right' || raw.align === 'center'
+      ? raw.align
+      : DEFAULT_TEXT_STYLE_DEFAULTS.align,
+    direction: raw.direction === 'ltr' || raw.direction === 'rtl' || raw.direction === 'auto'
+      ? raw.direction
+      : DEFAULT_TEXT_STYLE_DEFAULTS.direction,
+    strokeEnabled: typeof raw.strokeEnabled === 'boolean'
+      ? raw.strokeEnabled
+      : DEFAULT_TEXT_STYLE_DEFAULTS.strokeEnabled,
+    strokeColor: typeof raw.strokeColor === 'string' && raw.strokeColor
+      ? raw.strokeColor
+      : DEFAULT_TEXT_STYLE_DEFAULTS.strokeColor,
+    strokeWidth: Number.isFinite(raw.strokeWidth)
+      ? Number(raw.strokeWidth)
+      : DEFAULT_TEXT_STYLE_DEFAULTS.strokeWidth,
+    shadowEnabled: typeof raw.shadowEnabled === 'boolean'
+      ? raw.shadowEnabled
+      : DEFAULT_TEXT_STYLE_DEFAULTS.shadowEnabled,
+    shadowColor: typeof raw.shadowColor === 'string' && raw.shadowColor
+      ? raw.shadowColor
+      : DEFAULT_TEXT_STYLE_DEFAULTS.shadowColor,
+    shadowBlur: Number.isFinite(raw.shadowBlur)
+      ? Number(raw.shadowBlur)
+      : DEFAULT_TEXT_STYLE_DEFAULTS.shadowBlur,
+    shadowOffsetX: Number.isFinite(raw.shadowOffsetX)
+      ? Number(raw.shadowOffsetX)
+      : DEFAULT_TEXT_STYLE_DEFAULTS.shadowOffsetX,
+    shadowOffsetY: Number.isFinite(raw.shadowOffsetY)
+      ? Number(raw.shadowOffsetY)
+      : DEFAULT_TEXT_STYLE_DEFAULTS.shadowOffsetY,
+    bgEnabled: typeof raw.bgEnabled === 'boolean' ? raw.bgEnabled : DEFAULT_TEXT_STYLE_DEFAULTS.bgEnabled,
+    bgColor: typeof raw.bgColor === 'string' && raw.bgColor ? raw.bgColor : DEFAULT_TEXT_STYLE_DEFAULTS.bgColor,
+    bgOpacity: Number.isFinite(raw.bgOpacity) ? Number(raw.bgOpacity) : DEFAULT_TEXT_STYLE_DEFAULTS.bgOpacity,
+    bgPaddingX: Number.isFinite(raw.bgPaddingX) ? Number(raw.bgPaddingX) : DEFAULT_TEXT_STYLE_DEFAULTS.bgPaddingX,
+    bgPaddingY: Number.isFinite(raw.bgPaddingY) ? Number(raw.bgPaddingY) : DEFAULT_TEXT_STYLE_DEFAULTS.bgPaddingY,
+    bgRadius: Number.isFinite(raw.bgRadius) ? Number(raw.bgRadius) : DEFAULT_TEXT_STYLE_DEFAULTS.bgRadius,
+  };
+}
+
 export function sanitizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
   const s = raw ?? {};
   const customDir =
@@ -142,6 +196,14 @@ export function sanitizeAppSettings(raw?: Partial<AppSettings> | null): AppSetti
     lastFontSize: s.lastFontSize ?? DEFAULT_APP_SETTINGS.lastFontSize,
     lastTextColor: s.lastTextColor ?? DEFAULT_APP_SETTINGS.lastTextColor,
     autoCheckUpdates: s.autoCheckUpdates ?? DEFAULT_APP_SETTINGS.autoCheckUpdates,
+    windowWidth: typeof s.windowWidth === 'number' && s.windowWidth >= 800 ? Math.round(s.windowWidth) : null,
+    windowHeight: typeof s.windowHeight === 'number' && s.windowHeight >= 600 ? Math.round(s.windowHeight) : null,
+    windowMaximized: Boolean(s.windowMaximized),
+    leftDockWidth:
+      typeof s.leftDockWidth === 'number' && s.leftDockWidth >= 220 ? Math.round(s.leftDockWidth) : null,
+    rightDockWidth:
+      typeof s.rightDockWidth === 'number' && s.rightDockWidth >= 240 ? Math.round(s.rightDockWidth) : null,
+    textDefaults: sanitizeTextStyleDefaults(s.textDefaults),
   };
 }
 
@@ -225,7 +287,7 @@ export const bridge = {
 
   async exportSticker(request: ExportStickerRequest): Promise<ExportJobAck> {
     if (!isTauriRuntime()) {
-      const jobId = `job_mock_${Date.now()}`;
+      const jobId = request.jobId || `job_mock_${Date.now()}`;
       window.setTimeout(() => {
         for (const cb of mockExportProgressListeners) {
           cb({

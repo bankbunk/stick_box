@@ -41,6 +41,7 @@ import {
   hitTestOverlayLayers,
   hitTestVideoLayer,
   isLayerActiveAtTime,
+  measureTextLayout,
   renderCompositeFrame,
   renderProjectPreviewPng,
   renderTimedOverlayPngs,
@@ -48,7 +49,7 @@ import {
   type LiveStrokePreview,
   type VideoDrawSource,
 } from '../lib/canvasRenderer';
-import { clamp, resolveTextDirection } from '../lib/format';
+import { clamp, isMultiVideoLayers, resolveTextDirection } from '../lib/format';
 import { useEditor, type EditorSnapshot } from '../lib/store';
 import { useAnchoredPopover } from '../lib/useAnchoredPopover';
 import {
@@ -84,7 +85,7 @@ interface DragMoveState {
   origX: number;
   origY: number;
   origBounds: LayerBounds;
-  snapshot: EditorSnapshot;
+  snapshot: EditorSnapshot | null;
   moved: boolean;
 }
 
@@ -240,6 +241,7 @@ export function StageCanvas() {
     addShapeLayer,
     addFreehandLayer,
     addImageLayerFromAsset,
+    duplicateLayerAt,
     updateLayer,
     beginSnapshot,
     commitSnapshot,
@@ -257,6 +259,7 @@ export function StageCanvas() {
   const frameRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const videoRef = useRef<HTMLVideoElement>(null);
+  const secondaryVideoHostRef = useRef<HTMLDivElement>(null);
   const inlineTextareaRef = useRef<HTMLTextAreaElement>(null);
 
   const imageCacheRef = useRef<ImageCache>(new ImageCache());
@@ -265,6 +268,19 @@ export function StageCanvas() {
   const hasDecodedVideoFrameRef = useRef(false);
   const initialSeekDoneRef = useRef(false);
   const lastSeekTargetRef = useRef<number | null>(null);
+
+  // Per-layer video players for additional sequential / PiP VideoLayers (keyed by VideoLayer.id)
+  interface SecondaryVideoPlayer {
+    video: HTMLVideoElement;
+    url: string;
+    ready: boolean;
+    hasDecoded: boolean;
+    lastFrame: HTMLCanvasElement | null;
+    lastSeekTarget: number | null;
+    pendingSeek: number | null;
+    cleanup: () => void;
+  }
+  const secondaryPlayersRef = useRef<Map<string, SecondaryVideoPlayer>>(new Map());
   const [videoReady, setVideoReady] = useState(false);
   const [renderTick, setRenderTick] = useState(0);
   const [viewportSize, setViewportSize] = useState({ w: 620, h: 560 });
@@ -285,6 +301,8 @@ export function StageCanvas() {
   const editingIsNewRef = useRef<boolean>(false);
   const dragRef = useRef<ActiveDrag | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
+  const wheelSnapRef = useRef<EditorSnapshot | null>(null);
+  const wheelSnapTimerRef = useRef<number | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -292,8 +310,6 @@ export function StageCanvas() {
   isPlayingRef.current = state.timeline.isPlaying;
   const videoReadyRef = useRef(videoReady);
   videoReadyRef.current = videoReady;
-  const activeVideoAssetRef = useRef(activeVideoAsset);
-  activeVideoAssetRef.current = activeVideoAsset;
   const liveStrokeRef = useRef(liveStroke);
   liveStrokeRef.current = liveStroke;
   const editingTextIdRef = useRef(editingTextId);
@@ -301,18 +317,70 @@ export function StageCanvas() {
 
   const shapePopover = useAnchoredPopover({ align: 'start' });
 
-  const activeVideoLayer = useMemo(
-    () => state.layers.find((l): l is VideoLayer => l.type === 'video') ?? null,
+  const videoLayers = useMemo(
+    () => state.layers.filter((l): l is VideoLayer => l.type === 'video'),
     [state.layers],
   );
 
-  const activeAssetId = activeVideoAsset?.id ?? null;
-  const activeAssetThumbUrl = activeVideoAsset?.thumbUrl ?? null;
-  const activeAssetProxyStatus = activeVideoAsset?.proxyStatus ?? 'none';
+  const activeVideoLayer = videoLayers[0] ?? null;
+  const primaryVideoLayerId = activeVideoLayer?.id ?? null;
+
+  // #2: Derive the primary <video> element's asset directly from activeVideoLayer.assetId
+  // so reordering video layers in LayersPanel always binds each <video> to its true MediaAsset!
+  const primaryVideoAsset = useMemo(() => {
+    if (!activeVideoLayer) return activeVideoAsset;
+    return state.mediaBin.find((a) => a.id === activeVideoLayer.assetId) ?? activeVideoAsset;
+  }, [activeVideoAsset, activeVideoLayer, state.mediaBin]);
+
+  const primaryVideoAssetRef = useRef(primaryVideoAsset);
+  primaryVideoAssetRef.current = primaryVideoAsset;
+
+  const secondaryVideoSpecs = useMemo(() => {
+    if (videoLayers.length <= 1) return [];
+    return videoLayers.slice(1).map((layer) => {
+      const asset = state.mediaBin.find((a) => a.id === layer.assetId) ?? null;
+      const url =
+        asset?.proxyUrl ||
+        (asset?.proxyStatus === 'building' ? null : asset?.srcUrl || null);
+      return { layerId: layer.id, assetId: layer.assetId, url };
+    });
+  }, [state.mediaBin, videoLayers]);
+
+  const secondaryVideoKey = useMemo(
+    () => secondaryVideoSpecs.map((s) => `${s.layerId}:${s.url ?? ''}`).join('|'),
+    [secondaryVideoSpecs],
+  );
+
+  // #10: Derived timing key of all video layers so paused seek immediately reacts to clip moves / Source In / Speed edits
+  const videoTimingKey = useMemo(
+    () =>
+      videoLayers
+        .map(
+          (l) =>
+            `${l.id}:${l.assetId}:${l.startSec}:${l.endSec}:${l.sourceInSec ?? ''}:${l.speed ?? ''}`,
+        )
+        .join('|'),
+    [videoLayers],
+  );
+
+  const primaryAssetId = primaryVideoAsset?.id ?? null;
+  const primaryAssetThumbUrl = primaryVideoAsset?.thumbUrl ?? null;
+  const primaryAssetProxyStatus = primaryVideoAsset?.proxyStatus ?? 'none';
 
   const videoSourceUrl =
-    activeVideoAsset?.proxyUrl ||
-    (activeVideoAsset?.proxyStatus === 'building' ? null : activeVideoAsset?.srcUrl || null);
+    primaryVideoAsset?.proxyUrl ||
+    (primaryVideoAsset?.proxyStatus === 'building' ? null : primaryVideoAsset?.srcUrl || null);
+
+  const computeLayerSourceTime = useCallback(
+    (layer: VideoLayer, clipTimeSec: number): number => {
+      const st = stateRef.current;
+      const srcIn = layer.sourceInSec ?? st.timeline.inSec;
+      const spd = Math.max(0.05, layer.speed ?? st.timeline.speed);
+      const localElapsed = Math.max(0, clipTimeSec - layer.startSec);
+      return Math.max(0, srcIn + localElapsed * spd);
+    },
+    [],
+  );
 
   // Capture last valid decoded <video> frame at its exact natural resolution so seeking never flickers/jumps width
   const captureValidVideoFrame = useCallback((vid: HTMLVideoElement): boolean => {
@@ -334,6 +402,34 @@ export function StageCanvas() {
         bctx.clearRect(0, 0, buf.width, buf.height);
         bctx.drawImage(vid, 0, 0, buf.width, buf.height);
         hasDecodedVideoFrameRef.current = true;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }, []);
+
+  const captureSecondaryFrame = useCallback((entry: SecondaryVideoPlayer): boolean => {
+    const vid = entry.video;
+    if (vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0 || vid.seeking) {
+      return false;
+    }
+    let buf = entry.lastFrame;
+    if (!buf) {
+      buf = document.createElement('canvas');
+      entry.lastFrame = buf;
+    }
+    if (buf.width !== vid.videoWidth || buf.height !== vid.videoHeight) {
+      buf.width = vid.videoWidth;
+      buf.height = vid.videoHeight;
+    }
+    const bctx = buf.getContext('2d');
+    if (bctx) {
+      try {
+        bctx.clearRect(0, 0, buf.width, buf.height);
+        bctx.drawImage(vid, 0, 0, buf.width, buf.height);
+        entry.hasDecoded = true;
         return true;
       } catch {
         return false;
@@ -374,14 +470,40 @@ export function StageCanvas() {
     return null;
   }, [captureValidVideoFrame]);
 
-  // Reset cached video frame & fallback ONLY when switching to a different video asset (or clearing video)
+  const getVideoSourcesMap = useCallback((): Map<string, VideoDrawSource> | undefined => {
+    const players = secondaryPlayersRef.current;
+    if (players.size === 0) return undefined;
+    const map = new Map<string, VideoDrawSource>();
+    const primaryLayer = stateRef.current.layers.find((l): l is VideoLayer => l.type === 'video');
+    if (primaryLayer) {
+      map.set(primaryLayer.id, getLiveVideoSource());
+    }
+    for (const [layerId, entry] of players.entries()) {
+      const vid = entry.video;
+      if (entry.ready && vid.readyState >= 2 && vid.videoWidth > 0 && !vid.seeking) {
+        if (!isPlayingRef.current) {
+          captureSecondaryFrame(entry);
+        } else {
+          entry.hasDecoded = true;
+        }
+        map.set(layerId, vid);
+      } else if (entry.lastFrame && entry.lastFrame.width > 0 && entry.lastFrame.height > 0) {
+        map.set(layerId, entry.lastFrame);
+      } else {
+        map.set(layerId, null);
+      }
+    }
+    return map;
+  }, [captureSecondaryFrame, getLiveVideoSource]);
+
+  // Reset cached video frame & fallback ONLY when switching primary video asset (or clearing video)
   useEffect(() => {
     fallbackImgRef.current = null;
     lastVideoFrameCanvasRef.current = null;
     hasDecodedVideoFrameRef.current = false;
     lastSeekTargetRef.current = null;
     initialSeekDoneRef.current = false;
-  }, [activeAssetId]);
+  }, [primaryAssetId]);
 
   // L7.4: Restore onboarding empty-state prompt on New Blank Canvas
   useEffect(() => {
@@ -435,10 +557,11 @@ export function StageCanvas() {
           stateRef.current,
           getLiveVideoSource(),
           imageCacheRef.current,
+          getVideoSourcesMap(),
         ),
     });
     return () => registerCanvasCapture(null);
-  }, [getLiveVideoSource, registerCanvasCapture]);
+  }, [getLiveVideoSource, getVideoSourcesMap, registerCanvasCapture]);
 
   // Preload any new ImageLayer URLs into taint-free ImageCache
   useEffect(() => {
@@ -482,6 +605,7 @@ export function StageCanvas() {
         layers: st.layers,
         clipTimeSec,
         videoSource: getLiveVideoSource(),
+        videoSources: getVideoSourcesMap(),
         imageCache: imageCacheRef.current,
         previewFontLayerId: st.selectedLayerId,
         previewFontFamily: st.previewFontFamily,
@@ -495,8 +619,134 @@ export function StageCanvas() {
 
       ctx.restore();
     },
-    [getLiveVideoSource],
+    [getLiveVideoSource, getVideoSourcesMap],
   );
+
+  // Sync secondary <video> elements for multi-video sequential & PiP overlay layers
+  useEffect(() => {
+    const players = secondaryPlayersRef.current;
+    const host = secondaryVideoHostRef.current;
+    const wantedIds = new Set(secondaryVideoSpecs.map((s) => s.layerId));
+
+    // Tear down removed secondary players
+    for (const [id, entry] of Array.from(players.entries())) {
+      if (!wantedIds.has(id)) {
+        entry.cleanup();
+        players.delete(id);
+      }
+    }
+
+    // Create or swap URL for active secondary video layers
+    for (const spec of secondaryVideoSpecs) {
+      const existing = players.get(spec.layerId);
+      if (existing && existing.url === (spec.url ?? '')) continue;
+      if (existing) {
+        existing.cleanup();
+        players.delete(spec.layerId);
+      }
+      if (!spec.url) continue;
+
+      const vid = document.createElement('video');
+      vid.crossOrigin = 'anonymous';
+      vid.preload = 'auto';
+      vid.muted = true;
+      vid.playsInline = true;
+      vid.setAttribute('aria-hidden', 'true');
+      vid.style.position = 'absolute';
+      vid.style.width = '1px';
+      vid.style.height = '1px';
+      vid.style.opacity = '0.001';
+      vid.style.pointerEvents = 'none';
+      host?.appendChild(vid);
+
+      const entry: SecondaryVideoPlayer = {
+        video: vid,
+        url: spec.url,
+        ready: false,
+        hasDecoded: false,
+        lastFrame: null,
+        lastSeekTarget: null,
+        pendingSeek: null,
+        cleanup: () => {},
+      };
+
+      const onLoadedData = () => {
+        entry.ready = true;
+        captureSecondaryFrame(entry);
+        const layer = stateRef.current.layers.find(
+          (l): l is VideoLayer => l.id === spec.layerId && l.type === 'video',
+        );
+        if (layer) {
+          const clipTime = getClipTimeSec(stateRef.current);
+          const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : 9999;
+          const target = clamp(computeLayerSourceTime(layer, clipTime), 0, Math.max(0, maxSec));
+          entry.lastSeekTarget = target;
+          if (Math.abs(vid.currentTime - target) > 0.012) {
+            try {
+              vid.currentTime = target;
+              return;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        paintCanvas();
+      };
+
+      const onSeeked = () => {
+        if (entry.pendingSeek !== null && !vid.seeking) {
+          const next = entry.pendingSeek;
+          entry.pendingSeek = null;
+          if (Math.abs(vid.currentTime - next) > 0.006) {
+            try {
+              vid.currentTime = next;
+              return;
+            } catch {
+              // ignore
+            }
+          }
+        }
+        captureSecondaryFrame(entry);
+        paintCanvas();
+      };
+
+      const onError = () => {
+        entry.ready = false;
+        paintCanvas();
+      };
+
+      vid.addEventListener('loadeddata', onLoadedData);
+      vid.addEventListener('seeked', onSeeked);
+      vid.addEventListener('error', onError);
+      entry.cleanup = () => {
+        vid.removeEventListener('loadeddata', onLoadedData);
+        vid.removeEventListener('seeked', onSeeked);
+        vid.removeEventListener('error', onError);
+        vid.pause();
+        vid.removeAttribute('src');
+        vid.load();
+        vid.remove();
+      };
+
+      players.set(spec.layerId, entry);
+      vid.src = spec.url;
+      vid.load();
+    }
+  }, [captureSecondaryFrame, computeLayerSourceTime, paintCanvas, secondaryVideoKey, secondaryVideoSpecs]);
+
+  // Dispose all secondary video players and pending wheel-zoom undo timer on unmount
+  useEffect(() => {
+    return () => {
+      for (const entry of secondaryPlayersRef.current.values()) {
+        entry.cleanup();
+      }
+      secondaryPlayersRef.current.clear();
+      if (wheelSnapTimerRef.current !== null) {
+        window.clearTimeout(wheelSnapTimerRef.current);
+        wheelSnapTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Load / swap hidden <video> source when active video asset or proxyUrl updates
   useEffect(() => {
@@ -524,7 +774,13 @@ export function StageCanvas() {
       if (!initialSeekDoneRef.current) {
         initialSeekDoneRef.current = true;
         const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : 9999;
-        const targetSec = clamp(stateRef.current.timeline.playheadSec, 0, Math.max(0, maxSec));
+        const st = stateRef.current;
+        const firstVidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video');
+        const rawTarget =
+          isMultiVideoLayers(st.layers) && firstVidLayer
+            ? computeLayerSourceTime(firstVidLayer, getClipTimeSec(st))
+            : st.timeline.playheadSec;
+        const targetSec = clamp(rawTarget, 0, Math.max(0, maxSec));
         lastSeekTargetRef.current = targetSec;
         if (Math.abs(vid.currentTime - targetSec) > 0.012) {
           try {
@@ -578,10 +834,10 @@ export function StageCanvas() {
   // Immediate fallback image (thumbUrl -> extract_exact_frame) ONLY before <video> decodes its first frame (M1.4)
   useEffect(() => {
     if (
-      !activeAssetId ||
+      !primaryAssetId ||
       videoReady ||
       hasDecodedVideoFrameRef.current ||
-      activeAssetProxyStatus === 'ready'
+      primaryAssetProxyStatus === 'ready'
     ) {
       return;
     }
@@ -599,14 +855,20 @@ export function StageCanvas() {
       img.src = url;
     };
 
-    if (!fallbackImgRef.current && activeAssetThumbUrl) {
-      loadFallbackUrl(activeAssetThumbUrl);
+    if (!fallbackImgRef.current && primaryAssetThumbUrl) {
+      loadFallbackUrl(primaryAssetThumbUrl);
     }
 
     const timer = window.setTimeout(() => {
       if (cancelled || videoReadyRef.current || hasDecodedVideoFrameRef.current) return;
+      const st = stateRef.current;
+      const firstVidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video');
+      const frameSec =
+        isMultiVideoLayers(st.layers) && firstVidLayer
+          ? computeLayerSourceTime(firstVidLayer, getClipTimeSec(st))
+          : st.timeline.playheadSec;
       bridge
-        .extractExactFrame(activeAssetId, stateRef.current.timeline.playheadSec)
+        .extractExactFrame(primaryAssetId, frameSec)
         .then((frameUrl) => {
           if (!cancelled && !hasDecodedVideoFrameRef.current && frameUrl) {
             loadFallbackUrl(frameUrl);
@@ -619,33 +881,90 @@ export function StageCanvas() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeAssetId, activeAssetProxyStatus, activeAssetThumbUrl, paintCanvas, state.timeline.playheadSec, videoReady]);
+  }, [
+    computeLayerSourceTime,
+    paintCanvas,
+    primaryAssetId,
+    primaryAssetProxyStatus,
+    primaryAssetThumbUrl,
+    state.timeline.playheadSec,
+    videoReady,
+  ]);
 
-  // Sync <video> seek ONLY when playheadSec genuinely changes while paused (never on tool switch / playback!)
+  // Sync <video> seek when playhead OR multi-video clip timing changes while paused (#1, #10)
   useEffect(() => {
     if (isPlayingRef.current || stateRef.current.timeline.isPlaying) return;
     const vid = videoRef.current;
-    if (!vid || !videoReady || vid.readyState < 1) return;
+    const st = stateRef.current;
+    const multiVideo = isMultiVideoLayers(st.layers);
+    const clipTime = getClipTimeSec(st);
 
-    const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : 9999;
-    const target = clamp(state.timeline.playheadSec, 0, Math.max(0, maxSec));
-    if (lastSeekTargetRef.current !== null && Math.abs(target - lastSeekTargetRef.current) < 0.0005) {
-      return;
-    }
-    lastSeekTargetRef.current = target;
-    if (Math.abs(vid.currentTime - target) < 0.004) return;
-
-    if (vid.seeking) {
-      pendingSeekRef.current = target;
-    } else {
-      pendingSeekRef.current = null;
-      try {
-        vid.currentTime = target;
-      } catch {
-        // ignore transient seek errors
+    if (vid && videoReady && vid.readyState >= 1) {
+      const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : 9999;
+      const primaryLayer = st.layers.find(
+        (l): l is VideoLayer => l.id === primaryVideoLayerId && l.type === 'video',
+      );
+      const rawTarget =
+        multiVideo && primaryLayer
+          ? computeLayerSourceTime(primaryLayer, clipTime)
+          : state.timeline.playheadSec;
+      const target = clamp(rawTarget, 0, Math.max(0, maxSec));
+      if (lastSeekTargetRef.current === null || Math.abs(target - lastSeekTargetRef.current) >= 0.0005) {
+        lastSeekTargetRef.current = target;
+        if (Math.abs(vid.currentTime - target) >= 0.004) {
+          if (vid.seeking) {
+            pendingSeekRef.current = target;
+          } else {
+            pendingSeekRef.current = null;
+            try {
+              vid.currentTime = target;
+            } catch {
+              // ignore transient seek errors
+            }
+          }
+        }
       }
     }
-  }, [state.timeline.playheadSec, videoReady]);
+
+    // Also seek any secondary sequential / PiP VideoLayers to their exact clip-relative source timestamp
+    const players = secondaryPlayersRef.current;
+    if (players.size > 0) {
+      for (const layer of st.layers) {
+        if (layer.type !== 'video' || layer.id === primaryVideoLayerId) continue;
+        const entry = players.get(layer.id);
+        if (!entry || !entry.ready || entry.video.readyState < 1) continue;
+        const maxSec =
+          Number.isFinite(entry.video.duration) && entry.video.duration > 0
+            ? entry.video.duration - 0.004
+            : 9999;
+        const target = clamp(computeLayerSourceTime(layer, clipTime), 0, Math.max(0, maxSec));
+        if (entry.lastSeekTarget !== null && Math.abs(target - entry.lastSeekTarget) < 0.0005) {
+          continue;
+        }
+        entry.lastSeekTarget = target;
+        if (Math.abs(entry.video.currentTime - target) < 0.004) continue;
+        if (entry.video.seeking) {
+          entry.pendingSeek = target;
+        } else {
+          entry.pendingSeek = null;
+          try {
+            entry.video.currentTime = target;
+          } catch {
+            // ignore
+          }
+        }
+      }
+    }
+  }, [
+    computeLayerSourceTime,
+    primaryVideoLayerId,
+    secondaryVideoKey,
+    state.timeline.inSec,
+    state.timeline.playheadSec,
+    state.timeline.speed,
+    videoReady,
+    videoTimingKey,
+  ]);
 
   // M1: Re-paint when editor state changes; skip redundant React paints during active playback (RAF loop drives 60fps painting!)
   useEffect(() => {
@@ -667,11 +986,14 @@ export function StageCanvas() {
     renderTick,
   ]);
 
-  // Smooth 60fps requestAnimationFrame loop playback (native <video>.play() for 0.25x..4x, seamless >4x/reverse/video-less)
+  // Smooth 60fps requestAnimationFrame loop playback (supports single-video, multi-video sequential/PiP, & video-less stickers)
   useEffect(() => {
     if (!state.timeline.isPlaying) {
       const vid = videoRef.current;
       if (vid && !vid.paused) vid.pause();
+      for (const entry of secondaryPlayersRef.current.values()) {
+        if (!entry.video.paused) entry.video.pause();
+      }
       return;
     }
 
@@ -681,17 +1003,16 @@ export function StageCanvas() {
 
     const getLoopBounds = () => {
       const st = stateRef.current;
-      const asset = activeVideoAssetRef.current;
-      if (!asset) {
+      const asset = primaryVideoAssetRef.current;
+      if (!asset || isMultiVideoLayers(st.layers)) {
+        // Video-less and multi-video modes both run strictly in sticker-relative [0..durationSec] (#1)
         return { start: 0, end: Math.max(0.1, st.timeline.durationSec) };
       }
       const start = Math.max(0, st.timeline.inSec);
-      const vidDur = asset.durationSec ?? start + st.timeline.durationSec * st.timeline.speed;
-      const end = clamp(
-        start + st.timeline.durationSec * Math.max(0.1, st.timeline.speed),
-        start + 0.05,
-        Math.max(start + 0.05, vidDur),
-      );
+      const speed = Math.max(0.1, st.timeline.speed);
+      const requestedEnd = start + st.timeline.durationSec * speed;
+      const vidDur = asset.durationSec ?? requestedEnd;
+      const end = clamp(requestedEnd, start + 0.05, Math.max(start + 0.05, vidDur));
       return { start, end };
     };
 
@@ -700,13 +1021,17 @@ export function StageCanvas() {
       curPlayhead = initialBounds.start;
     }
 
-    const canUseNative = (st: typeof stateRef.current, v: HTMLVideoElement | null): boolean =>
-      Boolean(activeVideoAssetRef.current) &&
-      videoReadyRef.current &&
-      Boolean(v) &&
-      st.timeline.shuttleRate === 1 &&
-      st.timeline.speed >= 0.25 &&
-      st.timeline.speed <= 4.0;
+    const canUseNative = (st: typeof stateRef.current, v: HTMLVideoElement | null): boolean => {
+      if (isMultiVideoLayers(st.layers)) return false;
+      return (
+        Boolean(primaryVideoAssetRef.current) &&
+        videoReadyRef.current &&
+        Boolean(v) &&
+        st.timeline.shuttleRate === 1 &&
+        st.timeline.speed >= 0.25 &&
+        st.timeline.speed <= 4.0
+      );
+    };
 
     const vid = videoRef.current;
     if (canUseNative(stateRef.current, vid) && vid) {
@@ -725,6 +1050,67 @@ export function StageCanvas() {
 
     let lastStoreSync = performance.now();
 
+    const syncMultiVideoPlayers = (st: typeof stateRef.current, playhead: number) => {
+      const clipTime = getClipTimeSec(st, playhead);
+      const shuttle = st.timeline.shuttleRate || 1;
+      const allVideos = st.layers.filter((l): l is VideoLayer => l.type === 'video');
+      const primaryId = allVideos[0]?.id ?? null;
+
+      const syncOne = (
+        vl: VideoLayer,
+        v: HTMLVideoElement,
+        activeNow: boolean,
+        srcTime: number,
+        effRate: number,
+      ) => {
+        const durLimit = Number.isFinite(v.duration) && v.duration > 0 ? v.duration - 0.004 : srcTime;
+        const clampedSrc = clamp(srcTime, 0, Math.max(0, durLimit));
+        if (activeNow && shuttle === 1 && effRate >= 0.25 && effRate <= 4.0) {
+          if (Math.abs(v.playbackRate - effRate) > 0.02) v.playbackRate = effRate;
+          if ((v.ended || Math.abs(v.currentTime - clampedSrc) > 0.14) && !v.seeking) {
+            try {
+              v.currentTime = clampedSrc;
+            } catch {
+              // ignore
+            }
+          }
+          if (v.paused && !v.seeking) {
+            void v.play().catch(() => {});
+          }
+        } else {
+          if (!v.paused) v.pause();
+          // #21.3: Pre-park inactive clips at their sourceInSec so loop replays never flash ending frames!
+          const parkTarget = activeNow
+            ? clampedSrc
+            : clamp(vl.sourceInSec ?? 0, 0, Math.max(0, durLimit));
+          if (!v.seeking && Math.abs(v.currentTime - parkTarget) > 0.02) {
+            try {
+              v.currentTime = parkTarget;
+            } catch {
+              // ignore
+            }
+          }
+        }
+      };
+
+      for (const vl of allVideos) {
+        const activeNow = vl.visible && clipTime >= vl.startSec - 0.01 && clipTime <= vl.endSec + 0.01;
+        const srcTime = computeLayerSourceTime(vl, clipTime);
+        const effRate = Math.max(0.05, vl.speed ?? st.timeline.speed) * shuttle;
+
+        if (vl.id === primaryId) {
+          const v = videoRef.current;
+          if (!v || !videoReadyRef.current) continue;
+          syncOne(vl, v, activeNow, srcTime, effRate);
+          continue;
+        }
+
+        const entry = secondaryPlayersRef.current.get(vl.id);
+        if (!entry || !entry.ready) continue;
+        syncOne(vl, entry.video, activeNow, srcTime, effRate);
+      }
+    };
+
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
       lastTs = now;
@@ -735,38 +1121,51 @@ export function StageCanvas() {
       const { start, end } = getLoopBounds();
       const span = Math.max(0.05, end - start);
       const v = videoRef.current;
+      const hasMulti = isMultiVideoLayers(st.layers);
       const wantNative = canUseNative(st, v);
 
-      // Handle speed crossing 4.0x / shuttle transitions cleanly without fighting currentTime
-      if (wantNative && v) {
+      if (hasMulti) {
+        // Multi-video playhead advances in real sticker seconds * shuttleRate (#1)
+        const rate = st.timeline.shuttleRate || 1;
+        curPlayhead += dt * rate;
+        if (rate >= 0 && curPlayhead >= end) {
+          curPlayhead = start + ((curPlayhead - start) % span);
+        } else if (rate < 0 && curPlayhead < start) {
+          curPlayhead = end - ((start - curPlayhead) % span);
+        }
+        syncMultiVideoPlayers(st, curPlayhead);
+      } else if (wantNative && v) {
         if (Math.abs(v.playbackRate - st.timeline.speed) > 0.02) {
           v.playbackRate = st.timeline.speed;
         }
-        if (v.paused && !v.seeking) {
-          try {
-            if (Math.abs(v.currentTime - curPlayhead) > 0.03) {
-              v.currentTime = curPlayhead;
-            }
-            void v.play().catch(() => {});
-          } catch {
-            // ignore
-          }
-        }
-        curPlayhead = v.currentTime;
-        if (curPlayhead >= end - 0.012 || curPlayhead < start - 0.05) {
+        // #21.2: Check v.ended BEFORE v.play() so EOF never flashes 0.0s before looping back to inSec!
+        if (v.ended || v.currentTime >= end - 0.012 || v.currentTime < start - 0.05) {
           captureValidVideoFrame(v);
           curPlayhead = start;
           try {
             v.currentTime = start;
+            if (v.paused) void v.play().catch(() => {});
           } catch {
             // ignore
           }
+        } else {
+          if (v.paused && !v.seeking) {
+            try {
+              if (Math.abs(v.currentTime - curPlayhead) > 0.03) {
+                v.currentTime = curPlayhead;
+              }
+              void v.play().catch(() => {});
+            } catch {
+              // ignore
+            }
+          }
+          curPlayhead = v.currentTime;
         }
       } else {
         if (v && !v.paused) {
           v.pause();
         }
-        const rate = activeVideoAssetRef.current
+        const rate = primaryVideoAssetRef.current
           ? st.timeline.speed * (st.timeline.shuttleRate || 1)
           : st.timeline.shuttleRate || 1;
         curPlayhead += dt * rate;
@@ -798,19 +1197,33 @@ export function StageCanvas() {
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
+      const hasMulti = isMultiVideoLayers(stateRef.current.layers);
       const v = videoRef.current;
       if (v) {
         if (!v.paused) {
-          curPlayhead = v.currentTime;
+          if (!hasMulti) curPlayhead = v.currentTime;
           v.pause();
         }
         captureValidVideoFrame(v);
+      }
+      for (const entry of secondaryPlayersRef.current.values()) {
+        if (!entry.video.paused) entry.video.pause();
+        captureSecondaryFrame(entry);
       }
       // Flush exact paused playhead to store & lastSeekTargetRef so pausing never snaps backward!
       lastSeekTargetRef.current = curPlayhead;
       setTimeline({ playheadSec: curPlayhead });
     };
-  }, [captureValidVideoFrame, paintCanvas, setTimeline, state.timeline.isPlaying, state.timeline.shuttleRate, videoReady]);
+  }, [
+    captureSecondaryFrame,
+    captureValidVideoFrame,
+    computeLayerSourceTime,
+    paintCanvas,
+    setTimeline,
+    state.timeline.isPlaying,
+    state.timeline.shuttleRate,
+    videoReady,
+  ]);
 
   // Compute selected layer bounds in canonical 512x512 coordinates for the SVG gizmo
   const selectedBounds = useMemo<LayerBounds | null>(() => {
@@ -1014,9 +1427,42 @@ export function StageCanvas() {
         return;
       }
 
+      // Helper: hit-test ALL active visible VideoLayers in reverse z-order (PiP top video beats background video!)
+      const findHitVideoLayer = (ignorePoint = false): VideoLayer | null => {
+        const clipTime = getClipTimeSec(st);
+        const sourcesMap = getVideoSourcesMap();
+
+        for (let i = st.layers.length - 1; i >= 0; i--) {
+          const l = st.layers[i];
+          if (l.type !== 'video' || !isLayerActiveAtTime(l, clipTime)) continue;
+          if (ignorePoint) return l;
+
+          const drawSrc =
+            sourcesMap?.get(l.id) ?? (l.id === primaryVideoLayerId ? getLiveVideoSource() : null);
+          const srcDims = getSourceDimensions(drawSrc);
+          const asset = st.mediaBin.find((a) => a.id === l.assetId);
+          const fallbackAssetDims =
+            asset && asset.width > 0 && asset.height > 0
+              ? { w: asset.width, h: asset.height }
+              : null;
+          if (hitTestVideoLayer(l, pt.x, pt.y, srcDims ?? fallbackAssetDims)) {
+            return l;
+          }
+        }
+        return null;
+      };
+
       // 4. Video Pan / Crop tool (H or middle-click)
       if (effectiveTool === 'pan') {
-        const vidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
+        const vidLayer =
+          (st.selectedLayerId
+            ? st.layers.find(
+                (l): l is VideoLayer =>
+                  l.id === st.selectedLayerId && l.type === 'video' && l.visible,
+              )
+            : null) ??
+          findHitVideoLayer(false) ??
+          findHitVideoLayer(true);
         if (vidLayer) {
           selectLayer(vidLayer.id);
           if (!vidLayer.locked) {
@@ -1052,48 +1498,53 @@ export function StageCanvas() {
         : null;
 
       if (hit && hit.type !== 'video') {
-        selectLayer(hit.id);
+        // Premiere Alt + Drag duplicate on canvas: clone layer & immediately drag the new copy!
+        let dragLayer: Layer = hit;
+        let snapshotForDrag: EditorSnapshot | null = beginSnapshot();
+        if (e.altKey) {
+          const cloned = duplicateLayerAt(hit.id, {});
+          if (cloned && cloned.type !== 'video') {
+            dragLayer = cloned;
+            // duplicateLayerAt already recorded the pre-duplicate undo snapshot -> 1 clean undo step!
+            snapshotForDrag = null;
+          }
+        } else {
+          selectLayer(hit.id);
+        }
         safeSetPointerCapture(e.currentTarget, e.pointerId);
-        const origBounds = ctx ? getLayerBounds(ctx, hit) : { cx: 256, cy: 256, width: 100, height: 100, rotationDeg: 0 };
+        const origBounds = ctx
+          ? getLayerBounds(ctx, dragLayer)
+          : { cx: 256, cy: 256, width: 100, height: 100, rotationDeg: 0 };
         dragRef.current = {
           mode: 'move',
-          layerId: hit.id,
+          layerId: dragLayer.id,
           startCanvas: pt,
-          origX: hit.x,
-          origY: hit.y,
+          origX: dragLayer.x,
+          origY: dragLayer.y,
           origBounds,
-          snapshot: beginSnapshot(),
+          snapshot: snapshotForDrag,
           moved: false,
         };
         return;
       }
 
-      // Clicking the visible VideoLayer on canvas selects it (and allows direct drag-pan if unlocked)
-      const vidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
-      if (vidLayer) {
-        const srcDims = getSourceDimensions(getLiveVideoSource());
-        const fallbackAssetDims =
-          activeVideoAssetRef.current &&
-          activeVideoAssetRef.current.width > 0 &&
-          activeVideoAssetRef.current.height > 0
-            ? { w: activeVideoAssetRef.current.width, h: activeVideoAssetRef.current.height }
-            : null;
-        if (hitTestVideoLayer(vidLayer, pt.x, pt.y, srcDims ?? fallbackAssetDims)) {
-          selectLayer(vidLayer.id);
-          if (!vidLayer.locked) {
-            safeSetPointerCapture(e.currentTarget, e.pointerId);
-            dragRef.current = {
-              mode: 'pan-video',
-              layerId: vidLayer.id,
-              startCanvas: pt,
-              origPanX: vidLayer.panX,
-              origPanY: vidLayer.panY,
-              snapshot: beginSnapshot(),
-              moved: false,
-            };
-          }
-          return;
+      // Clicking any active visible VideoLayer (in reverse z-order: PiP over background!) selects & pans it
+      const hitVideo = findHitVideoLayer(false);
+      if (hitVideo) {
+        selectLayer(hitVideo.id);
+        if (!hitVideo.locked) {
+          safeSetPointerCapture(e.currentTarget, e.pointerId);
+          dragRef.current = {
+            mode: 'pan-video',
+            layerId: hitVideo.id,
+            startCanvas: pt,
+            origPanX: hitVideo.panX,
+            origPanY: hitVideo.panY,
+            snapshot: beginSnapshot(),
+            moved: false,
+          };
         }
+        return;
       }
 
       // Clicked transparent empty canvas outside video -> show Canvas Background properties
@@ -1104,8 +1555,11 @@ export function StageCanvas() {
       beginSnapshot,
       clientToCanvas,
       commitInlineTextEdit,
+      duplicateLayerAt,
       getLiveVideoSource,
+      getVideoSourcesMap,
       openInlineTextEdit,
+      primaryVideoLayerId,
       selectLayer,
       updateLayer,
     ],
@@ -1366,16 +1820,23 @@ export function StageCanvas() {
               false,
             );
           } else if (hasE || hasW) {
-            const nextWidth = clamp(orig.width + signX * ldx * scaleMult, 72, CANVAS_SIZE * 1.6);
-            const deltaW = nextWidth - orig.width;
-            // Anchor opposite side cleanly even for left/right aligned text
-            const shift = shiftCenter(deltaW, 0);
+            // #17: Seed wrap width from rendered width so narrowing short unwrapped text never slides sideways
+            const effectiveStartW = Math.min(orig.width, b.width);
+            const nextWidth = Math.round(
+              clamp(effectiveStartW + signX * ldx * scaleMult, 72, CANVAS_SIZE * 1.6),
+            );
+            const ctx = canvasRef.current?.getContext('2d');
+            const nextMeasuredW = ctx
+              ? measureTextLayout(ctx, { ...orig, width: nextWidth }).boxWidth
+              : b.width;
+            const actualDeltaW = nextMeasuredW - b.width;
+            const shift = shiftCenter(actualDeltaW, 0);
             updateLayer(
               orig.id,
               {
                 x: Math.round(orig.x + shift.dx),
                 y: Math.round(orig.y + shift.dy),
-                width: Math.round(nextWidth),
+                width: nextWidth,
               } as Partial<TextLayer>,
               false,
             );
@@ -1488,7 +1949,7 @@ export function StageCanvas() {
         return;
       }
 
-      if (drag.moved) {
+      if (drag.moved && drag.snapshot) {
         commitSnapshot(drag.snapshot);
       }
     },
@@ -1536,17 +1997,41 @@ export function StageCanvas() {
         return;
       }
 
-      const vidLayer = stateRef.current.layers.find(
-        (l): l is VideoLayer => l.type === 'video' && l.visible && !l.locked,
+      const selectedVid = stateRef.current.layers.find(
+        (l): l is VideoLayer =>
+          l.id === stateRef.current.selectedLayerId && l.type === 'video' && l.visible && !l.locked,
       );
-      if (vidLayer && (stateRef.current.tool === 'pan' || stateRef.current.selectedLayerId === vidLayer.id || !stateRef.current.selectedLayerId)) {
+      const vidLayer =
+        selectedVid ??
+        stateRef.current.layers.find(
+          (l): l is VideoLayer => l.type === 'video' && l.visible && !l.locked,
+        );
+      if (
+        vidLayer &&
+        (stateRef.current.tool === 'pan' ||
+          stateRef.current.selectedLayerId === vidLayer.id ||
+          !stateRef.current.selectedLayerId)
+      ) {
         e.preventDefault();
+        // #18.2: Coalesce wheel-zoom undo snapshots with a 300ms idle debounce so wheel notches never flood undo history
+        if (!wheelSnapRef.current) {
+          wheelSnapRef.current = beginSnapshot();
+        }
+        if (wheelSnapTimerRef.current !== null) {
+          window.clearTimeout(wheelSnapTimerRef.current);
+        }
         const factor = delta > 0 ? 1.08 : 1 / 1.08;
         const nextZoom = clamp(Number((vidLayer.zoom * factor).toFixed(3)), 0.25, 6.0);
-        updateLayer(vidLayer.id, { zoom: nextZoom } as Partial<VideoLayer>, true);
+        updateLayer(vidLayer.id, { zoom: nextZoom } as Partial<VideoLayer>, false);
+        wheelSnapTimerRef.current = window.setTimeout(() => {
+          wheelSnapTimerRef.current = null;
+          const snap = wheelSnapRef.current;
+          wheelSnapRef.current = null;
+          if (snap) commitSnapshot(snap);
+        }, 300);
       }
     },
-    [setStageView, updateLayer],
+    [beginSnapshot, commitSnapshot, setStageView, updateLayer],
   );
 
   const handleRailAddText = useCallback(() => {
@@ -1723,6 +2208,7 @@ export function StageCanvas() {
               type="button"
               className="btn btn-soft btn-xs"
               style={{ padding: '0 5px', fontSize: 10, flexShrink: 0 }}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={handleResetVideoCrop}
               title="Reset video pan, zoom, and rotation"
             >
@@ -1748,6 +2234,7 @@ export function StageCanvas() {
                 title={tip}
                 className={`seg-btn${state.canvasBg.previewBackdrop === mode ? ' active' : ''}`}
                 style={{ padding: '1px 6px', fontSize: 10 }}
+                onMouseDown={(e) => e.preventDefault()}
                 onClick={() => setBackdrop(mode)}
               >
                 {label}
@@ -1759,6 +2246,7 @@ export function StageCanvas() {
             type="button"
             className={`btn btn-soft btn-xs${state.showSafeZone ? ' active' : ''}`}
             style={{ padding: '0 5px', fontSize: 10, gap: 3 }}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setStageView({ showSafeZone: !state.showSafeZone })}
             title="Toggle Telegram 10% Safe Zone guide"
           >
@@ -1770,6 +2258,7 @@ export function StageCanvas() {
             type="button"
             className={`btn btn-soft btn-xs${state.snapEnabled ? ' active' : ''}`}
             style={{ padding: '0 5px', fontSize: 10, gap: 3 }}
+            onMouseDown={(e) => e.preventDefault()}
             onClick={() => setStageView({ snapEnabled: !state.snapEnabled })}
             title="Toggle magnetic snap guides (hold Alt while dragging to bypass)"
           >
@@ -1792,6 +2281,7 @@ export function StageCanvas() {
               style={{ width: 20, height: 22 }}
               title="Zoom out stage (Ctrl + Wheel)"
               aria-label="Zoom out stage"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
                 setStageView({ canvasZoom: clamp(Number((state.canvasZoom - 0.15).toFixed(2)), 0.5, 2.5) })
               }
@@ -1803,6 +2293,7 @@ export function StageCanvas() {
               className="btn btn-soft btn-xs mono"
               title="Reset stage zoom to 100%"
               style={{ minWidth: 38, padding: '0 4px', fontSize: 10, justifyContent: 'center' }}
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() => setStageView({ canvasZoom: 1 })}
             >
               {Math.round(state.canvasZoom * 100)}%
@@ -1813,6 +2304,7 @@ export function StageCanvas() {
               style={{ width: 20, height: 22 }}
               title="Zoom in stage (Ctrl + Wheel)"
               aria-label="Zoom in stage"
+              onMouseDown={(e) => e.preventDefault()}
               onClick={() =>
                 setStageView({ canvasZoom: clamp(Number((state.canvasZoom + 0.15).toFixed(2)), 0.5, 2.5) })
               }
@@ -1874,6 +2366,7 @@ export function StageCanvas() {
             id={shapePopover.triggerId}
             type="button"
             popoverTarget={shapePopover.popoverId}
+            onMouseDown={(e) => e.preventDefault()}
             style={{
               ...shapePopover.triggerStyle,
               position: 'relative',
@@ -2021,13 +2514,13 @@ export function StageCanvas() {
               'radial-gradient(circle at 1px 1px, rgba(45,45,45,0.08) 1px, transparent 0) 0 0 / 18px 18px, var(--bg-paper)',
           }}
         >
-          {/* Floating Pen Brush HUD (keeps Stage Header uncluttered even at 1080px) */}
+          {/* Floating Pen Brush HUD (#23: docked cleanly at bottom-center so it never covers top canvas edge at 720px) */}
           {state.tool === 'pen' && (
             <div
               className="row"
               style={{
                 position: 'absolute',
-                top: 8,
+                bottom: 8,
                 left: '50%',
                 transform: 'translateX(-50%)',
                 zIndex: 20,
@@ -2103,6 +2596,21 @@ export function StageCanvas() {
               width: 1,
               height: 1,
               opacity: 0.001,
+              pointerEvents: 'none',
+              left: 0,
+              top: 0,
+              zIndex: -1,
+            }}
+          />
+          {/* Host container for additional sequential / PiP <video> elements */}
+          <div
+            ref={secondaryVideoHostRef}
+            aria-hidden="true"
+            style={{
+              position: 'absolute',
+              width: 1,
+              height: 1,
+              overflow: 'hidden',
               pointerEvents: 'none',
               left: 0,
               top: 0,
@@ -2340,122 +2848,123 @@ export function StageCanvas() {
                 }}
               />
             )}
+          </div>
 
-            {/* Empty-State Prompt: Supports BOTH Video/Image Drop AND Transparent Canvas Drawing */}
-            {showEmptyPrompt && (
+          {/* Empty-State Prompt (#23: mounted inside viewportRef so it never clips/overflows when canvasZoom < 1) */}
+          {showEmptyPrompt && (
+            <div
+              style={{
+                position: 'absolute',
+                inset: 0,
+                display: 'flex',
+                flexDirection: 'column',
+                alignItems: 'center',
+                justifyContent: 'center',
+                padding: 20,
+                textAlign: 'center',
+                pointerEvents: 'none',
+                zIndex: 18,
+              }}
+            >
               <div
                 style={{
-                  position: 'absolute',
-                  inset: 0,
+                  pointerEvents: 'auto',
+                  maxWidth: 310,
+                  padding: '16px 18px',
+                  borderRadius: 'var(--r-lg)',
+                  border: '2px solid var(--border-ink)',
+                  background: 'rgba(243, 240, 232, 0.94)',
+                  boxShadow: '4px 4px 0 rgba(45, 45, 45, 0.18)',
                   display: 'flex',
                   flexDirection: 'column',
                   alignItems: 'center',
-                  justifyContent: 'center',
-                  padding: 24,
-                  textAlign: 'center',
-                  pointerEvents: 'none',
+                  gap: 10,
                 }}
+                onPointerDown={(e) => e.stopPropagation()}
               >
                 <div
                   style={{
-                    pointerEvents: 'auto',
-                    maxWidth: 310,
-                    padding: '16px 18px',
-                    borderRadius: 'var(--r-lg)',
-                    border: '2px solid var(--border-ink)',
-                    background: 'rgba(243, 240, 232, 0.94)',
-                    boxShadow: '4px 4px 0 rgba(45, 45, 45, 0.18)',
-                    display: 'flex',
-                    flexDirection: 'column',
-                    alignItems: 'center',
-                    gap: 10,
+                    fontFamily: 'var(--font-display)',
+                    fontSize: 13,
+                    fontWeight: 900,
+                    letterSpacing: '0.07em',
+                    textTransform: 'uppercase',
+                    color: 'var(--ink)',
                   }}
-                  onPointerDown={(e) => e.stopPropagation()}
                 >
-                  <div
-                    style={{
-                      fontFamily: 'var(--font-display)',
-                      fontSize: 13,
-                      fontWeight: 900,
-                      letterSpacing: '0.07em',
-                      textTransform: 'uppercase',
-                      color: 'var(--ink)',
-                    }}
-                  >
-                    512×512 Sticker Canvas
-                  </div>
-                  <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', lineHeight: 1.45 }}>
-                    Drop any video or image here, or start crafting directly on a pure transparent
-                    canvas.
-                  </div>
+                  512×512 Sticker Canvas
+                </div>
+                <div style={{ fontSize: 11.5, color: 'var(--ink-muted)', lineHeight: 1.45 }}>
+                  Drop any video or image here, or start crafting directly on a pure transparent
+                  canvas.
+                </div>
 
+                <button
+                  type="button"
+                  className="btn btn-ink btn-sm"
+                  style={{ width: '100%' }}
+                  onClick={() => pickAndImportMedia('all')}
+                >
+                  <Upload size={13} />
+                  Open Video / Image
+                </button>
+
+                <div
+                  style={{
+                    width: '100%',
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    fontSize: 10,
+                    fontWeight: 700,
+                    color: 'var(--ink-subtle)',
+                    textTransform: 'uppercase',
+                    letterSpacing: '0.06em',
+                  }}
+                >
+                  <span style={{ flex: 1, height: 1, background: 'var(--border-hair)' }} />
+                  <span>or draw transparent</span>
+                  <span style={{ flex: 1, height: 1, background: 'var(--border-hair)' }} />
+                </div>
+
+                <div className="row" style={{ width: '100%', gap: 6 }}>
                   <button
                     type="button"
-                    className="btn btn-ink btn-sm"
-                    style={{ width: '100%' }}
-                    onClick={() => pickAndImportMedia('all')}
+                    className="btn btn-soft btn-xs"
+                    style={{ flex: 1 }}
+                    onClick={handleRailAddText}
                   >
-                    <Upload size={13} />
-                    Open Video / Image
+                    <Type size={12} />
+                    Text
                   </button>
-
-                  <div
-                    style={{
-                      width: '100%',
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 6,
-                      fontSize: 10,
-                      fontWeight: 700,
-                      color: 'var(--ink-subtle)',
-                      textTransform: 'uppercase',
-                      letterSpacing: '0.06em',
+                  <button
+                    type="button"
+                    className="btn btn-soft btn-xs"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      setEmptyDismissed(true);
+                      addShapeLayer('star');
                     }}
                   >
-                    <span style={{ flex: 1, height: 1, background: 'var(--border-hair)' }} />
-                    <span>or draw transparent</span>
-                    <span style={{ flex: 1, height: 1, background: 'var(--border-hair)' }} />
-                  </div>
-
-                  <div className="row" style={{ width: '100%', gap: 6 }}>
-                    <button
-                      type="button"
-                      className="btn btn-soft btn-xs"
-                      style={{ flex: 1 }}
-                      onClick={handleRailAddText}
-                    >
-                      <Type size={12} />
-                      Text
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-soft btn-xs"
-                      style={{ flex: 1 }}
-                      onClick={() => {
-                        setEmptyDismissed(true);
-                        addShapeLayer('star');
-                      }}
-                    >
-                      <Shapes size={12} />
-                      Shape
-                    </button>
-                    <button
-                      type="button"
-                      className="btn btn-soft btn-xs"
-                      style={{ flex: 1 }}
-                      onClick={() => {
-                        setEmptyDismissed(true);
-                        setTool('pen');
-                      }}
-                    >
-                      <PenTool size={12} />
-                      Brush
-                    </button>
-                  </div>
+                    <Shapes size={12} />
+                    Shape
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-soft btn-xs"
+                    style={{ flex: 1 }}
+                    onClick={() => {
+                      setEmptyDismissed(true);
+                      setTool('pen');
+                    }}
+                  >
+                    <PenTool size={12} />
+                    Brush
+                  </button>
                 </div>
               </div>
-            )}
-          </div>
+            </div>
+          )}
         </div>
       </div>
 
@@ -2479,6 +2988,7 @@ function ToolRailButton({ icon, shortcut, title, active, onClick }: ToolRailButt
       title={title}
       aria-label={title}
       aria-pressed={active}
+      onMouseDown={(e) => e.preventDefault()}
       onClick={onClick}
       style={{
         position: 'relative',

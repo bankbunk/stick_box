@@ -22,6 +22,57 @@ export type ShapeKind =
   | 'badge';
 export type EditorTool = 'select' | 'pan' | 'text' | 'shape' | 'pen';
 
+/** Persisted default style applied to newly created Text layers. */
+export interface TextStyleDefaults {
+  fontFamily: string;
+  fontWeight: number;
+  italic: boolean;
+  fontSize: number;
+  lineHeight: number;
+  color: string;
+  align: TextAlign;
+  direction: TextDirection;
+  strokeEnabled: boolean;
+  strokeColor: string;
+  strokeWidth: number;
+  shadowEnabled: boolean;
+  shadowColor: string;
+  shadowBlur: number;
+  shadowOffsetX: number;
+  shadowOffsetY: number;
+  bgEnabled: boolean;
+  bgColor: string;
+  bgOpacity: number;
+  bgPaddingX: number;
+  bgPaddingY: number;
+  bgRadius: number;
+}
+
+export const DEFAULT_TEXT_STYLE_DEFAULTS: TextStyleDefaults = {
+  fontFamily: 'Segoe UI',
+  fontWeight: 700,
+  italic: false,
+  fontSize: 56,
+  lineHeight: 1.2,
+  color: '#FFFFFF',
+  align: 'center',
+  direction: 'auto',
+  strokeEnabled: true,
+  strokeColor: '#2D2D2D',
+  strokeWidth: 5,
+  shadowEnabled: true,
+  shadowColor: 'rgba(0,0,0,0.55)',
+  shadowBlur: 6,
+  shadowOffsetX: 2,
+  shadowOffsetY: 3,
+  bgEnabled: false,
+  bgColor: '#2D2D2D',
+  bgOpacity: 0.78,
+  bgPaddingX: 16,
+  bgPaddingY: 8,
+  bgRadius: 12,
+};
+
 /** Matches Rust `models::AppSettings` (`#[serde(rename_all = "camelCase")]`). */
 export interface AppSettings {
   exportDestination: ExportDestination;
@@ -40,6 +91,12 @@ export interface AppSettings {
   lastFontSize: number;
   lastTextColor: string;
   autoCheckUpdates: boolean;
+  windowWidth?: number | null;
+  windowHeight?: number | null;
+  windowMaximized?: boolean;
+  leftDockWidth?: number | null;
+  rightDockWidth?: number | null;
+  textDefaults?: TextStyleDefaults | null;
 }
 
 export const DEFAULT_APP_SETTINGS: AppSettings = {
@@ -55,9 +112,15 @@ export const DEFAULT_APP_SETTINGS: AppSettings = {
   scalingAlgo: 'lanczos',
   lastFontFamily: 'Segoe UI',
   lastFontWeight: 700,
-  lastFontSize: 48,
+  lastFontSize: 56,
   lastTextColor: '#FFFFFF',
   autoCheckUpdates: true,
+  windowWidth: null,
+  windowHeight: null,
+  windowMaximized: false,
+  leftDockWidth: null,
+  rightDockWidth: null,
+  textDefaults: null,
 };
 
 /** Matches Rust `models::SystemProfile`. */
@@ -136,6 +199,7 @@ export interface PreparePlaybackAck {
   status: string;
   proxyUrl: string | null;
   filmstrip: FilmstripInfo | null;
+  thumbUrl?: string | null;
 }
 
 export interface MediaProxyProgressEvent {
@@ -144,6 +208,7 @@ export interface MediaProxyProgressEvent {
   pct: number;
   proxyUrl?: string | null;
   filmstrip?: FilmstripInfo | null;
+  thumbUrl?: string | null;
   error?: string | null;
 }
 
@@ -176,11 +241,14 @@ export interface LayerBase {
   opacity: number; // 0..1
   startSec: number; // relative to clip start [0..durationSec]
   endSec: number; // relative to clip start [0..durationSec]
+  trackIndex?: number; // shared timeline lane index (0 = first lane)
 }
 
 export interface VideoLayer extends LayerBase {
   type: 'video';
   assetId: string;
+  sourceInSec?: number; // independent source seek start (defaults to timeline.inSec for primary clip)
+  speed?: number; // independent clip speed multiplier (defaults to timeline.speed for primary clip)
   panX: number;
   panY: number;
   zoom: number;
@@ -326,6 +394,9 @@ export interface ExportVideoSpec {
   path: string;
   startSec: number;
   durationSec: number;
+  timelineStartSec?: number;
+  timelineEndSec?: number | null;
+  zOrder?: number;
   speed: number;
   panX: number;
   panY: number;
@@ -348,6 +419,7 @@ export interface ExportOverlaySpec {
   startSec: number;
   endSec: number;
   behindVideo?: boolean;
+  zOrder?: number;
 }
 
 export interface ExportEncodingConfig {
@@ -366,9 +438,11 @@ export interface ExportEncodingConfig {
 
 /** Matches Rust `models::ExportStickerRequest`. */
 export interface ExportStickerRequest {
+  jobId?: string;
   outputPath?: string | null;
   suggestedName?: string | null;
   video?: ExportVideoSpec | null;
+  videos?: ExportVideoSpec[];
   durationSec: number;
   canvasBg: ExportCanvasBg;
   overlays: ExportOverlaySpec[];
@@ -442,6 +516,7 @@ export interface ProjectAssetRef {
   codec?: string | null;
   pixFmt?: string | null;
   hasAlpha: boolean;
+  needsProxy?: boolean | null;
   sizeBytes: number;
 }
 
@@ -473,6 +548,7 @@ export interface LoadedProject {
   summary: ProjectSummary;
   document: ProjectDocument;
   mediaAssets: MediaAsset[];
+  missingAssets?: string[];
 }
 
 /** Matches Rust `models::UpdateInfo`. */

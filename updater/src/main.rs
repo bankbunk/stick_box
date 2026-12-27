@@ -411,8 +411,13 @@ fn run_ffmpeg_update(exe_dir: &Path, force: bool, skip_verify: bool) -> Result<b
     }
     let _ = fs::remove_dir_all(&staging);
 
-    // M7: Smoke-test libvpx-vp9 + libx264 before swapping ./bin/
+    // M7 + #15: Smoke-test ffprobe presence + libvpx-vp9 + libx264 before swapping ./bin/
     let test_ff = bin_new.join("ffmpeg.exe");
+    let test_fp = bin_new.join("ffprobe.exe");
+    if !test_fp.is_file() {
+        let _ = fs::remove_dir_all(&bin_new);
+        return Err("Downloaded FFmpeg archive is missing ffprobe.exe.".into());
+    }
     let enc_out = Command::new(&test_ff)
         .args(["-hide_banner", "-encoders"])
         .output()

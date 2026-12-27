@@ -247,6 +247,39 @@ pub fn pix_fmt_has_alpha(pix_fmt: &str) -> bool {
         || pf == "pal8"
 }
 
+/// Parse Matroska/WebM stream tag `DURATION` formatted as `HH:MM:SS.nnnnnnnnn` (e.g. `00:00:10.052000000`).
+pub fn parse_mkv_duration_tag(raw: &str) -> Option<f64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        return s.parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0);
+    }
+    let h: f64 = parts[0].parse().ok()?;
+    let m: f64 = parts[1].parse().ok()?;
+    let sec: f64 = parts[2].parse().ok()?;
+    let total = h * 3600.0 + m * 60.0 + sec;
+    if total.is_finite() && total > 0.0 {
+        Some(total)
+    } else {
+        None
+    }
+}
+
+fn stream_duration_tag(s: &FfprobeStream) -> Option<f64> {
+    let tags = s.tags.as_ref()?;
+    for (k, v) in tags {
+        if k.eq_ignore_ascii_case("duration") {
+            if let Some(d) = parse_mkv_duration_tag(v) {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
 pub fn should_build_scrub_proxy(
     codec: Option<&str>,
     pix_fmt: Option<&str>,
@@ -254,7 +287,13 @@ pub fn should_build_scrub_proxy(
     height: u32,
     avg_gop_frames: Option<f64>,
     has_alpha: bool,
+    has_duration_mismatch: bool,
 ) -> bool {
+    // Duration-patched Long Sticker WebMs (e.g. 0.42069s header vs 10.05s packets) ALWAYS need a clean proxy!
+    if has_duration_mismatch {
+        return true;
+    }
+
     let codec_lc = codec.map(|c| c.to_ascii_lowercase()).unwrap_or_default();
     let max_dim = width.max(height);
 
@@ -447,19 +486,52 @@ pub async fn probe_media(
         .and_then(|s| s.parse::<u64>().ok())
         .filter(|&n| n > 0);
 
-    let mut duration_sec = vstream
+    let stream_dur = vstream
         .duration
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
-        .filter(|d| d.is_finite() && *d > 0.0)
-        .or_else(|| {
-            parsed
-                .format
-                .as_ref()
-                .and_then(|f| f.duration.as_deref())
-                .and_then(|s| s.parse::<f64>().ok())
-                .filter(|d| d.is_finite() && *d > 0.0)
-        });
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let format_dur = parsed
+        .format
+        .as_ref()
+        .and_then(|f| f.duration.as_deref())
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|d| d.is_finite() && *d > 0.0);
+    let tag_dur = stream_duration_tag(vstream);
+
+    let ext_lc = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    let is_mkv_webm = matches!(ext_lc.as_str(), "webm" | "mkv");
+
+    let mut duration_sec = stream_dur.or(format_dur);
+    let mut has_duration_mismatch = false;
+
+    // Detect duration-patched Long Sticker WebMs (e.g. format.duration = 0.42069s while stream tag DURATION = 00:00:10.052)
+    if is_mkv_webm {
+        let header_dur = duration_sec.unwrap_or(0.0);
+        let tag_differs = tag_dur
+            .map(|td| (td - header_dur).abs() > 0.25 && td > header_dur + 0.25)
+            .unwrap_or(false);
+        if tag_differs || header_dur < 1.0 {
+            if frame_count.is_none() {
+                frame_count = count_packets_fallback(&ffprobe, path, job_guard).await;
+            }
+            let packet_dur = frame_count.map(|fc| (fc as f64) / fps.max(1.0));
+            let true_dur = [duration_sec, tag_dur, packet_dur]
+                .into_iter()
+                .flatten()
+                .fold(0.0f64, f64::max);
+            if true_dur > 0.0 {
+                if header_dur > 0.0 && (true_dur - header_dur).abs() > 0.25 {
+                    has_duration_mismatch = true;
+                }
+                duration_sec = Some(true_dur);
+            }
+        }
+    }
 
     // M3: Fallback duration for GIFs / headerless videos
     if duration_sec.is_none() {
@@ -477,10 +549,11 @@ pub async fn probe_media(
         frame_count = duration_sec.map(|d| (d * fps).round().max(1.0) as u64);
     }
 
-    let maybe_fast_h264 = codec
-        .as_deref()
-        .map(|c| c.eq_ignore_ascii_case("h264"))
-        .unwrap_or(false)
+    let maybe_fast_h264 = !has_duration_mismatch
+        && codec
+            .as_deref()
+            .map(|c| c.eq_ignore_ascii_case("h264"))
+            .unwrap_or(false)
         && pix_fmt
             .as_deref()
             .map(|p| matches!(p.to_ascii_lowercase().as_str(), "yuv420p" | "yuvj420p"))
@@ -500,6 +573,7 @@ pub async fn probe_media(
         height,
         avg_gop_frames,
         has_alpha,
+        has_duration_mismatch,
     );
 
     Ok(MediaProbe {
@@ -527,8 +601,9 @@ pub async fn extract_single_thumbnail(
     if let Some(parent) = dst.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
+    // #6: Ensure even dimensions and square pixels for odd/anamorphic sources
     let scale = format!(
-        "scale='if(gte(iw,ih),min({max_dim},iw),-2)':'if(gte(iw,ih),-2,min({max_dim},ih))':flags=fast_bilinear"
+        "scale='trunc(iw*sar/2)*2:ih',setsar=1,scale='if(gte(iw,ih),trunc(min({max_dim},iw)/2)*2,-2)':'if(gte(iw,ih),-2,trunc(min({max_dim},ih)/2)*2)':flags=fast_bilinear"
     );
     let mut cmd = ffmpeg_command_low_priority(ffmpeg);
     cmd.arg("-y");
@@ -711,13 +786,23 @@ pub async fn import_media_paths(
             if !probe.needs_proxy {
                 Some(src_url.clone())
             } else {
-                let proxy_path = state.paths.proxies_dir().join(format!("{cache_key}.mp4"));
+                let (proxy_path, proxy_mime) = if probe.has_alpha {
+                    (
+                        state.paths.proxies_dir().join(format!("{cache_key}.webm")),
+                        "video/webm",
+                    )
+                } else {
+                    (
+                        state.paths.proxies_dir().join(format!("{cache_key}.mp4")),
+                        "video/mp4",
+                    )
+                };
                 if proxy_path.is_file() {
                     let pid = format!("{id}_proxy");
                     Some(
                         state
                             .media_server
-                            .register_file(&pid, proxy_path, "video/mp4"),
+                            .register_file(&pid, proxy_path, proxy_mime),
                     )
                 } else {
                     None
@@ -824,6 +909,15 @@ mod tests {
     }
 
     #[test]
+    fn test_parse_mkv_duration_tag_sticker_webm() {
+        let d = parse_mkv_duration_tag("00:00:10.052000000").unwrap();
+        assert!((d - 10.052).abs() < 1e-6);
+        let d2 = parse_mkv_duration_tag("01:02:03.500").unwrap();
+        assert!((d2 - 3723.5).abs() < 1e-6);
+        assert_eq!(parse_mkv_duration_tag(""), None);
+    }
+
+    #[test]
     fn test_should_build_scrub_proxy() {
         // 4634.mp4: 10-bit AV1 -> MUST build proxy
         assert!(should_build_scrub_proxy(
@@ -832,6 +926,7 @@ mod tests {
             608,
             1080,
             None,
+            false,
             false
         ));
         // Short-GOP 8-bit H.264 720p -> skip proxy
@@ -841,6 +936,7 @@ mod tests {
             1280,
             720,
             Some(10.0),
+            false,
             false
         ));
         // Long-GOP 8-bit H.264 -> build proxy
@@ -850,6 +946,7 @@ mod tests {
             1280,
             720,
             Some(120.0),
+            false,
             false
         ));
         // 4K H.264 -> build proxy
@@ -859,15 +956,27 @@ mod tests {
             3840,
             2160,
             Some(5.0),
+            false,
             false
         ));
-        // M3: Alpha VP9 WebM sticker <=1080p -> skip opaque H.264 proxy to preserve alpha in preview
+        // M3: Alpha VP9 WebM sticker <=1080p (clean header) -> skip opaque H.264 proxy to preserve alpha in preview
         assert!(!should_build_scrub_proxy(
             Some("vp9"),
             Some("yuva420p"),
             512,
             512,
             None,
+            true,
+            false
+        ));
+        // Duration-patched Long Sticker WebM (0.42069s header vs 10.052s stream) -> MUST build clean proxy even if alpha VP9!
+        assert!(should_build_scrub_proxy(
+            Some("vp9"),
+            Some("yuva420p"),
+            512,
+            512,
+            None,
+            true,
             true
         ));
     }

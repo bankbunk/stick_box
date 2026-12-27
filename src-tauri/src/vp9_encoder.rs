@@ -127,13 +127,9 @@ pub fn solve_next_bitrate(
         if next_kbps >= cur_kbps {
             next_kbps = cur_kbps.saturating_sub(4).max(MIN_BITRATE_KBPS);
         }
-        // H6: Prevent duplicate retry dead-loop at floor
+        // #12: At bitrate floor while still overshooting, return EscalateFps so 10 fps + denoise rung is attempted!
         if next_kbps == cur_kbps {
-            return if fps > 10 {
-                SolverDecision::EscalateFps
-            } else {
-                SolverDecision::Accept
-            };
+            return SolverDecision::EscalateFps;
         }
         SolverDecision::Retry { next_kbps }
     }
@@ -417,51 +413,93 @@ fn sanitize_scale_algo(algo: &str) -> &'static str {
     }
 }
 
-pub fn export_needs_alpha(
-    req: &ExportStickerRequest,
-    video_dims: Option<(u32, u32)>,
-    video_has_alpha: bool,
-) -> bool {
-    if req.canvas_bg.mode.eq_ignore_ascii_case("solid") {
-        return false;
+/// Resolve effective list of videos for export (supports both legacy `req.video` and Wave 5 `req.videos[]`).
+pub fn effective_videos(req: &ExportStickerRequest) -> Vec<ExportVideoSpec> {
+    if !req.videos.is_empty() {
+        req.videos.clone()
+    } else if let Some(ref v) = req.video {
+        vec![v.clone()]
+    } else {
+        Vec::new()
     }
-    let Some(ref v) = req.video else {
-        return true;
-    };
-    if video_has_alpha
+}
+
+#[derive(Debug, Clone)]
+pub struct PreparedVideoInput {
+    pub spec: ExportVideoSpec,
+    pub dims: (u32, u32),
+    pub has_alpha: bool,
+    pub mask_path: Option<PathBuf>,
+    pub tl_start: f64,
+    pub tl_end: f64,
+}
+
+fn single_video_covers_canvas_opaquely(v: &ExportVideoSpec, dims: (u32, u32), has_alpha: bool) -> bool {
+    if has_alpha
         || !v.mask_kind.eq_ignore_ascii_case("none")
         || v.opacity < 0.999
         || v.rotation_deg.abs() > 0.01
     {
-        return true;
+        return false;
     }
-    if let Some((w, h)) = video_dims {
-        let base_scale = (512.0 / w.max(1) as f64).max(512.0 / h.max(1) as f64);
-        let eff_w = w as f64 * base_scale * v.zoom.max(0.05);
-        let eff_h = h as f64 * base_scale * v.zoom.max(0.05);
-        let left = 256.0 + v.pan_x - eff_w * 0.5;
-        let right = 256.0 + v.pan_x + eff_w * 0.5;
-        let top = 256.0 + v.pan_y - eff_h * 0.5;
-        let bottom = 256.0 + v.pan_y + eff_h * 0.5;
-        if left > 0.5 || top > 0.5 || right < 511.5 || bottom < 511.5 {
-            return true;
-        }
-    }
-    false
+    let (w, h) = dims;
+    let base_scale = (512.0 / w.max(1) as f64).max(512.0 / h.max(1) as f64);
+    let eff_w = w as f64 * base_scale * v.zoom.max(0.05);
+    let eff_h = h as f64 * base_scale * v.zoom.max(0.05);
+    let left = 256.0 + v.pan_x - eff_w * 0.5;
+    let right = 256.0 + v.pan_x + eff_w * 0.5;
+    let top = 256.0 + v.pan_y - eff_h * 0.5;
+    let bottom = 256.0 + v.pan_y + eff_h * 0.5;
+    left <= 0.5 && top <= 0.5 && right >= 511.5 && bottom >= 511.5
 }
 
-/// Build deterministic FFmpeg `filter_complex` string for video+underlays+overlays and zero-video stickers.
-/// - C3: applies `setsar=1` after scaling.
-/// - C4: multiplies `[vid_raw]` existing alpha with `[vmask]` (`alphaextract` + `blend=all_mode=multiply` + `alphamerge`).
-/// - C5: only applies `hqdn3d` when `denoise && !has_alpha`.
-/// - C6: composites `[bg] -> underlays (behind_video==true) -> [vid_ready] -> overlays (behind_video==false)`.
-/// - L1: puts `fps={fps}` right after `setpts`, pads tightly (or skips pad when video covers 512x512),
-///       and composites PNG overlays in crisp `rgba` space before converting once to `yuv420p`/`yuva420p`.
-pub fn build_filter_complex(
+pub fn export_needs_alpha_multi(
+    req: &ExportStickerRequest,
+    videos: &[PreparedVideoInput],
+    effective_dur: f64,
+) -> bool {
+    if req.canvas_bg.mode.eq_ignore_ascii_case("solid") {
+        return false;
+    }
+    if videos.is_empty() {
+        return true;
+    }
+    // Check whether opaque full-cover video(s) cover the entire [0..effective_dur] without any transparent gaps
+    let mut intervals: Vec<(f64, f64)> = videos
+        .iter()
+        .filter(|pv| single_video_covers_canvas_opaquely(&pv.spec, pv.dims, pv.has_alpha))
+        .map(|pv| (pv.tl_start.max(0.0), pv.tl_end.min(effective_dur)))
+        .filter(|(s, e)| *e > *s + 0.001)
+        .collect();
+    if intervals.is_empty() {
+        return true;
+    }
+    intervals.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut covered = 0.0f64;
+    for (s, e) in intervals {
+        if s > covered + 0.02 {
+            return true;
+        }
+        if e > covered {
+            covered = e;
+        }
+    }
+    covered < effective_dur - 0.02
+}
+
+/// Build deterministic FFmpeg `filter_complex` string supporting:
+/// - Zero-video pure-transparent stickers
+/// - Single-video stickers (tight pad / early fps / alpha multiply / underlays + overlays)
+/// - Multi-video sequential cuts (e.g. Clip A [0..3s] -> Clip B [3..6s]) AND PiP video/GIF overlays
+///   composited together with timed RGBA PNG overlays in exact ascending `z_order`!
+///
+/// Input ordering:
+/// - For each video `k` in `videos`: video input (and immediately after it, its `-loop 1` mask PNG if `mask_path.is_some()`).
+/// - After all video/mask inputs: overlay PNG inputs `0..overlay_count`.
+pub fn build_filter_complex_multi(
     req: &ExportStickerRequest,
     effective_dur: f64,
-    video_dims: Option<(u32, u32)>,
-    has_mask: bool,
+    videos: &[PreparedVideoInput],
     overlay_count: usize,
     fps: u32,
     has_alpha: bool,
@@ -482,45 +520,29 @@ pub fn build_filter_complex(
         "color=c={bg_color}:s=512x512:r={fps}:d={dur:.4},format=rgba[bg]"
     ));
 
-    let mut cur_label = "bg".to_string();
-    let overlay_base_idx: usize = if req.video.is_some() {
-        if has_mask { 2 } else { 1 }
-    } else {
-        0
-    };
-
-    let mut underlays: Vec<usize> = Vec::new();
-    let mut front_overlays: Vec<usize> = Vec::new();
-    for i in 0..overlay_count {
-        if req.overlays[i].behind_video && req.video.is_some() {
-            underlays.push(i);
+    // Track FFmpeg input indices for every video (and its optional mask) + overlays
+    let mut next_inp: usize = 0;
+    let mut video_inp_indices: Vec<(usize, Option<usize>)> = Vec::with_capacity(videos.len());
+    for pv in videos {
+        let v_idx = next_inp;
+        next_inp += 1;
+        let m_idx = if pv.mask_path.is_some() {
+            let m = next_inp;
+            next_inp += 1;
+            Some(m)
         } else {
-            front_overlays.push(i);
-        }
+            None
+        };
+        video_inp_indices.push((v_idx, m_idx));
     }
+    let overlay_base_idx = next_inp;
 
-    // C6: Composite layers positioned behind the video layer first
-    for &ov_i in &underlays {
-        let inp_idx = overlay_base_idx + ov_i;
-        let ov = &req.overlays[ov_i];
-        let next_label = format!("stage_ul_{ov_i}");
-        let full_span = ov.start_sec <= 0.01 && ov.end_sec >= dur - 0.01;
-        if full_span {
-            parts.push(format!(
-                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb[{next_label}]"
-            ));
-        } else {
-            let s = ov.start_sec.max(0.0);
-            let e = ov.end_sec.min(dur).max(s);
-            parts.push(format!(
-                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb:enable='between(t,{s:.4},{e:.4})'[{next_label}]"
-            ));
-        }
-        cur_label = next_label;
-    }
-
-    if let Some(ref v) = req.video {
-        let (orig_w, orig_h) = video_dims.unwrap_or((512, 512));
+    // Build each video chain independently
+    let mut video_ready_labels: Vec<String> = Vec::with_capacity(videos.len());
+    for (k, pv) in videos.iter().enumerate() {
+        let (v_inp, m_inp) = video_inp_indices[k];
+        let v = &pv.spec;
+        let (orig_w, orig_h) = pv.dims;
         let speed = v.speed.clamp(0.1, 10.0);
         let zoom = v.zoom.clamp(0.05, 10.0);
         let base_scale = (512.0 / orig_w.max(1) as f64).max(512.0 / orig_h.max(1) as f64);
@@ -533,9 +555,15 @@ pub fn build_filter_complex(
             sh += 1;
         }
 
-        // L1: Downsample FPS right after setpts so scale/rotate/pad/crop process only kept frames!
+        // Shift PTS to exact timeline_start_sec so sequential/PiP clips play at their timeline offset
+        let pts_expr = if pv.tl_start > 0.001 {
+            format!("(PTS-STARTPTS)/{speed:.6}+{:.6}/TB", pv.tl_start)
+        } else {
+            format!("(PTS-STARTPTS)/{speed:.6}")
+        };
+
         let mut vchain = format!(
-            "[0:v]setpts=(PTS-STARTPTS)/{speed:.6},fps={fps},scale={sw}:{sh}:flags={algo},setsar=1"
+            "[{v_inp}:v]setpts={pts_expr},fps={fps},scale={sw}:{sh}:flags={algo},setsar=1"
         );
         if v.flip_h {
             vchain.push_str(",hflip");
@@ -543,8 +571,8 @@ pub fn build_filter_complex(
         if v.flip_v {
             vchain.push_str(",vflip");
         }
-        // C5: Only apply hqdn3d when !has_alpha (before RGBA conversion) so alpha is never stripped
-        if denoise && !has_alpha {
+        // #12: Only denoise when global output AND this source video have no alpha
+        if denoise && !has_alpha && !pv.has_alpha {
             vchain.push_str(",hqdn3d=1.5:1.5:4:4");
         }
         vchain.push_str(",format=rgba");
@@ -557,7 +585,6 @@ pub fn build_filter_complex(
             ));
         }
 
-        // L1: Tight pad only by the exact margin needed (skip pad entirely when unrotated video covers 512x512!)
         let covers_unrotated = !has_rot && {
             let left = 256.0 + v.pan_x - (sw as f64) * 0.5;
             let right = 256.0 + v.pan_x + (sw as f64) * 0.5;
@@ -593,54 +620,134 @@ pub fn build_filter_complex(
             let op = v.opacity.clamp(0.0, 1.0);
             vchain.push_str(&format!(",colorchannelmixer=aa={op:.4}"));
         }
-        vchain.push_str("[vid_raw]");
+
+        let raw_lbl = format!("vid_raw_{k}");
+        vchain.push_str(&format!("[{raw_lbl}]"));
         parts.push(vchain);
 
-        // C4: Multiply existing [vid_raw] alpha with [vmask] instead of destructively overwriting!
-        let vid_ready = if has_mask {
+        if let Some(m_idx) = m_inp {
+            let masked_lbl = format!("vid_masked_{k}");
             parts.push(format!(
-                "[vid_raw]split=2[vrgb][va_src];\
-                 [va_src]alphaextract[va];\
-                 [1:v]fps={fps},format=gray[vm];\
-                 [va][vm]blend=all_mode=multiply:shortest=1[va_mul];\
-                 [vrgb][va_mul]alphamerge[vid_masked]"
+                "[{raw_lbl}]split=2[vrgb_{k}][va_src_{k}];\
+                 [va_src_{k}]alphaextract[va_{k}];\
+                 [{m_idx}:v]fps={fps},format=gray[vm_{k}];\
+                 [va_{k}][vm_{k}]blend=all_mode=multiply:shortest=1[va_mul_{k}];\
+                 [vrgb_{k}][va_mul_{k}]alphamerge[{masked_lbl}]"
             ));
-            "vid_masked"
+            video_ready_labels.push(masked_lbl);
         } else {
-            "vid_raw"
-        };
-
-        parts.push(format!(
-            "[{cur_label}][{vid_ready}]overlay=0:0:format=rgb:shortest=1[stage_v]"
-        ));
-        cur_label = "stage_v".to_string();
+            video_ready_labels.push(raw_lbl);
+        }
     }
 
-    // Composite front overlays (above video or on zero-video canvas)
-    for &ov_i in &front_overlays {
-        let inp_idx = overlay_base_idx + ov_i;
-        let ov = &req.overlays[ov_i];
-        let next_label = format!("stage_ov_{ov_i}");
-        let full_span = ov.start_sec <= 0.01 && ov.end_sec >= dur - 0.01;
-        if full_span {
-            parts.push(format!(
-                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb[{next_label}]"
-            ));
-        } else {
-            let s = ov.start_sec.max(0.0);
-            let e = ov.end_sec.min(dur).max(s);
-            parts.push(format!(
-                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb:enable='between(t,{s:.4},{e:.4})'[{next_label}]"
-            ));
+    // Unified z-order compositing list (handles both explicit `z_order` and legacy `behind_video` flag)
+    #[derive(Clone, Copy)]
+    enum StageItem {
+        Video(usize),
+        Overlay(usize),
+    }
+
+    let has_explicit_z = videos.iter().any(|pv| pv.spec.z_order != 0)
+        || req.overlays.iter().take(overlay_count).any(|o| o.z_order != 0);
+
+    let mut stage_items: Vec<(i32, usize, StageItem)> = Vec::new();
+    if has_explicit_z {
+        for (k, pv) in videos.iter().enumerate() {
+            stage_items.push((pv.spec.z_order, k, StageItem::Video(k)));
         }
-        cur_label = next_label;
+        for i in 0..overlay_count {
+            stage_items.push((req.overlays[i].z_order, videos.len() + i, StageItem::Overlay(i)));
+        }
+    } else {
+        // Legacy fallback using `behind_video`
+        for i in 0..overlay_count {
+            if req.overlays[i].behind_video && !videos.is_empty() {
+                stage_items.push((-100, i, StageItem::Overlay(i)));
+            }
+        }
+        for k in 0..videos.len() {
+            stage_items.push((0, k, StageItem::Video(k)));
+        }
+        for i in 0..overlay_count {
+            if !(req.overlays[i].behind_video && !videos.is_empty()) {
+                stage_items.push((100, i, StageItem::Overlay(i)));
+            }
+        }
+    }
+    stage_items.sort_by_key(|&(z, ord, _)| (z, ord));
+
+    let mut cur_label = "bg".to_string();
+    let single_full_video = videos.len() == 1
+        && videos[0].tl_start <= 0.01
+        && videos[0].tl_end >= dur - 0.01;
+
+    for (step_idx, (_, _, item)) in stage_items.into_iter().enumerate() {
+        match item {
+            StageItem::Video(k) => {
+                let next_label = format!("stage_v_{k}_{step_idx}");
+                let pv = &videos[k];
+                let vlbl = &video_ready_labels[k];
+                if single_full_video {
+                    parts.push(format!(
+                        "[{cur_label}][{vlbl}]overlay=0:0:format=rgb:shortest=1[{next_label}]"
+                    ));
+                } else {
+                    let s = pv.tl_start.max(0.0);
+                    let e = pv.tl_end.min(dur).max(s);
+                    // #21.4: eof_action=repeat + half-open [s, e) (inclusive at final end) prevents 1-frame cut leaks/flashes!
+                    let enable_expr = if e >= dur - 0.001 {
+                        format!("gte(t,{s:.4})*lte(t,{e:.4})")
+                    } else {
+                        format!("gte(t,{s:.4})*lt(t,{e:.4})")
+                    };
+                    parts.push(format!(
+                        "[{cur_label}][{vlbl}]overlay=0:0:format=rgb:eof_action=repeat:enable='{enable_expr}'[{next_label}]"
+                    ));
+                }
+                cur_label = next_label;
+            }
+            StageItem::Overlay(ov_i) => {
+                let inp_idx = overlay_base_idx + ov_i;
+                let ov = &req.overlays[ov_i];
+                let next_label = format!("stage_ov_{ov_i}_{step_idx}");
+                let full_span = ov.start_sec <= 0.01 && ov.end_sec >= dur - 0.01;
+                if full_span {
+                    parts.push(format!(
+                        "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb[{next_label}]"
+                    ));
+                } else {
+                    let s = ov.start_sec.max(0.0);
+                    let e = ov.end_sec.min(dur).max(s);
+                    parts.push(format!(
+                        "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb:enable='between(t,{s:.4},{e:.4})'[{next_label}]"
+                    ));
+                }
+                cur_label = next_label;
+            }
+        }
     }
 
     parts.push(format!("[{cur_label}]fps={fps},format={out_pix}[out]"));
     parts.join(";")
 }
 
-pub fn resolve_output_path(req: &ExportStickerRequest, settings: &AppSettings) -> PathBuf {
+fn is_inside_dir(candidate: &Path, parent: &Path) -> bool {
+    let norm_cand = std::fs::canonicalize(candidate).unwrap_or_else(|_| candidate.to_path_buf());
+    let norm_parent = std::fs::canonicalize(parent).unwrap_or_else(|_| parent.to_path_buf());
+    if cfg!(windows) {
+        let cs = norm_cand.to_string_lossy().to_ascii_lowercase();
+        let ps = norm_parent.to_string_lossy().to_ascii_lowercase();
+        cs == ps || cs.starts_with(&format!("{ps}\\")) || cs.starts_with(&format!("{ps}/"))
+    } else {
+        norm_cand.starts_with(&norm_parent)
+    }
+}
+
+pub fn resolve_output_path(
+    req: &ExportStickerRequest,
+    settings: &AppSettings,
+    paths: &crate::paths::AppPaths,
+) -> PathBuf {
     if let Some(ref explicit) = req.output_path {
         let trimmed = explicit.trim();
         if !trimmed.is_empty() {
@@ -660,14 +767,20 @@ pub fn resolve_output_path(req: &ExportStickerRequest, settings: &AppSettings) -
         }
     }
 
+    let first_video_path = req
+        .videos
+        .first()
+        .or(req.video.as_ref())
+        .map(|v| v.path.as_str());
+
     let stem = req
         .suggested_name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
         .map(sanitize_stem)
         .or_else(|| {
-            req.video.as_ref().and_then(|v| {
-                Path::new(&v.path)
+            first_video_path.and_then(|vp| {
+                Path::new(vp)
                     .file_stem()
                     .and_then(|s| s.to_str())
                     .map(sanitize_stem)
@@ -686,19 +799,21 @@ pub fn resolve_output_path(req: &ExportStickerRequest, settings: &AppSettings) -
         format!("{stem}{suffix}.webm")
     };
 
+    let projects_root = paths.projects_dir();
     let base_dir = match settings.export_destination {
         OutputDestination::Desktop | OutputDestination::Ask => desktop_dir(),
-        OutputDestination::SameFolder => req
-            .video
-            .as_ref()
-            .and_then(|v| Path::new(&v.path).parent().map(|p| p.to_path_buf()))
-            .filter(|p| p.is_dir())
+        OutputDestination::SameFolder => first_video_path
+            .and_then(|vp| Path::new(vp).parent().map(|p| p.to_path_buf()))
+            // #4: Never export inside portable projects/ (re-saving prunes unknown files in assets/)!
+            .filter(|p| p.is_dir() && !is_inside_dir(p, &projects_root))
             .unwrap_or_else(desktop_dir),
         OutputDestination::Custom => settings
             .custom_output_dir
             .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
             .map(PathBuf::from)
-            .filter(|p| p.is_dir())
+            .filter(|p| p.is_dir() || std::fs::create_dir_all(p).is_ok())
             .unwrap_or_else(desktop_dir),
     };
 
@@ -789,8 +904,7 @@ async fn run_ffmpeg_encode_pass(
     ffmpeg: &Path,
     job_guard: &Arc<JobGuard>,
     job_id: &str,
-    video: Option<&ExportVideoSpec>,
-    mask_path: Option<&Path>,
+    videos: &[PreparedVideoInput],
     overlay_paths: &[PathBuf],
     filter_complex: &str,
     duration_sec: f64,
@@ -815,17 +929,18 @@ async fn run_ffmpeg_encode_pass(
     let mut cmd = ffmpeg_command(ffmpeg);
     cmd.arg("-y");
 
-    if let Some(v) = video {
+    for pv in videos {
+        let v = &pv.spec;
         let speed = v.speed.clamp(0.1, 10.0);
-        let src_read_dur = duration_sec * speed + 0.15;
+        let clip_tl_dur = (pv.tl_end - pv.tl_start).max(0.1);
+        let src_read_dur = clip_tl_dur * speed + 0.15;
         if v.start_sec > 0.001 {
             cmd.args(["-ss", &format!("{:.4}", v.start_sec)]);
         }
         cmd.args(["-t", &format!("{src_read_dur:.4}"), "-i", &v.path]);
-    }
-    if let Some(mp) = mask_path {
-        // C4: -loop 1 guarantees clean framesync across all frames when multiplying mask alpha
-        cmd.args(["-loop", "1", "-i"]).arg(mp);
+        if let Some(ref mp) = pv.mask_path {
+            cmd.args(["-framerate", "1", "-loop", "1", "-i"]).arg(mp);
+        }
     }
     for ov in overlay_paths {
         cmd.arg("-i").arg(ov);
@@ -1007,7 +1122,14 @@ pub async fn start_export_job(
     req: ExportStickerRequest,
 ) -> Result<ExportJobAck, String> {
     let ffmpeg = resolve_ffmpeg(&state.paths)?;
-    let job_id = format!("exp_{}", &Uuid::new_v4().simple().to_string()[..10]);
+    // #3: Honor frontend pre-assigned job_id so fast-fail/early events never race with EXPORT_STARTED
+    let job_id = req
+        .job_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 64)
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| format!("exp_{}", &Uuid::new_v4().simple().to_string()[..10]));
     let cancel = Arc::new(AtomicBool::new(false));
 
     if let Ok(mut map) = state.active_exports.lock() {
@@ -1185,36 +1307,56 @@ async fn execute_export_inner(
         overlay_paths.push(p);
     }
 
-    // 2. Probe source video (with C3 rotation+SAR display dims!) & clamp effective duration (H5)
+    // 2. Probe all source videos (with C3 rotation+SAR display dims!) & generate per-video mask PNGs
     let mut duration_sec = req.duration_sec.clamp(0.25, 60.0);
-    let (video_dims, video_has_alpha) = if let Some(ref v) = req.video {
-        let probe = probe_media(paths, Path::new(&v.path), MediaKind::Video, Some(job_guard)).await?;
-        if let Some(vdur) = probe.duration_sec {
-            let speed = v.speed.clamp(0.1, 10.0);
-            let avail = ((vdur - v.start_sec.max(0.0)).max(0.0) / speed).max(0.25);
-            if duration_sec > avail {
-                duration_sec = avail.clamp(0.25, 60.0);
-            }
-        }
-        (Some((probe.width, probe.height)), probe.has_alpha)
-    } else {
-        (None, false)
-    };
+    let raw_videos = effective_videos(req);
+    let mut prepared_videos: Vec<PreparedVideoInput> = Vec::with_capacity(raw_videos.len());
 
-    let mask_path = if let Some(ref v) = req.video {
-        if !v.mask_kind.eq_ignore_ascii_case("none") {
-            let mp = work_dir.join("mask.png");
+    for (idx, v) in raw_videos.into_iter().enumerate() {
+        let probe =
+            probe_media(paths, Path::new(&v.path), MediaKind::Video, Some(job_guard)).await?;
+        let tl_start = v.timeline_start_sec.max(0.0);
+        let speed = v.speed.clamp(0.1, 10.0);
+        let max_avail_out = probe
+            .duration_sec
+            .map(|vdur| ((vdur - v.start_sec.max(0.0)).max(0.0) / speed).max(0.1))
+            .unwrap_or(duration_sec);
+        let requested_end = v
+            .timeline_end_sec
+            .unwrap_or_else(|| tl_start + v.duration_sec.max(0.1));
+        let tl_end = requested_end
+            .min(tl_start + max_avail_out)
+            .min(duration_sec)
+            .max(tl_start + 0.05);
+
+        let mask_path = if !v.mask_kind.eq_ignore_ascii_case("none") {
+            let mp = work_dir.join(format!("mask_{idx}.png"));
             generate_mask_png(&v.mask_kind, v.mask_radius_px as f32, &mp)?;
             Some(mp)
         } else {
             None
-        }
-    } else {
-        None
-    };
+        };
 
-    let has_alpha = export_needs_alpha(req, video_dims, video_has_alpha);
-    let final_output = resolve_output_path(req, settings);
+        prepared_videos.push(PreparedVideoInput {
+            spec: v,
+            dims: (probe.width, probe.height),
+            has_alpha: probe.has_alpha,
+            mask_path,
+            tl_start,
+            tl_end,
+        });
+    }
+
+    // H5: For single-video full-span clips, clamp effective duration to available video span
+    if prepared_videos.len() == 1 && prepared_videos[0].tl_start <= 0.01 {
+        let end = prepared_videos[0].tl_end;
+        if end < duration_sec {
+            duration_sec = end.clamp(0.25, 60.0);
+        }
+    }
+
+    let has_alpha = export_needs_alpha_multi(req, &prepared_videos, duration_sec);
+    let final_output = resolve_output_path(req, settings, paths);
     if let Some(parent) = final_output.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create output folder: {e}"))?;
@@ -1227,13 +1369,12 @@ async fn execute_export_inner(
 
     // H6: Try fast path for static single-overlay zero-video sticker, falling back to auto-fit if > cap_bytes!
     let mut run_autofit = !is_manual;
-    if !is_manual && req.video.is_none() && req.overlays.len() <= 1 {
+    if !is_manual && prepared_videos.is_empty() && req.overlays.len() <= 1 {
         let fps = 10;
-        let fc = build_filter_complex(
+        let fc = build_filter_complex_multi(
             req,
             duration_sec,
-            None,
-            false,
+            &[],
             overlay_paths.len(),
             fps,
             has_alpha,
@@ -1245,8 +1386,7 @@ async fn execute_export_inner(
             ffmpeg,
             job_guard,
             job_id,
-            None,
-            None,
+            &[],
             &overlay_paths,
             &fc,
             duration_sec,
@@ -1275,11 +1415,10 @@ async fn execute_export_inner(
     if is_manual {
         let fps = chosen_fps;
         let br = req.encoding.manual_bitrate_kbps.unwrap_or(680).clamp(MIN_BITRATE_KBPS, 4000);
-        let fc = build_filter_complex(
+        let fc = build_filter_complex_multi(
             req,
             duration_sec,
-            video_dims,
-            mask_path.is_some(),
+            &prepared_videos,
             overlay_paths.len(),
             fps,
             has_alpha,
@@ -1293,8 +1432,7 @@ async fn execute_export_inner(
                 ffmpeg,
                 job_guard,
                 job_id,
-                req.video.as_ref(),
-                mask_path.as_deref(),
+                &prepared_videos,
                 &overlay_paths,
                 &fc,
                 duration_sec,
@@ -1319,8 +1457,7 @@ async fn execute_export_inner(
                 ffmpeg,
                 job_guard,
                 job_id,
-                req.video.as_ref(),
-                mask_path.as_deref(),
+                &prepared_videos,
                 &overlay_paths,
                 &fc,
                 duration_sec,
@@ -1346,8 +1483,7 @@ async fn execute_export_inner(
                 ffmpeg,
                 job_guard,
                 job_id,
-                req.video.as_ref(),
-                mask_path.as_deref(),
+                &prepared_videos,
                 &overlay_paths,
                 &fc,
                 duration_sec,
@@ -1376,7 +1512,7 @@ async fn execute_export_inner(
             .unwrap_or(0);
 
         let mut best_valid_file: Option<(PathBuf, u64, u32)> = None;
-        let mut last_file: Option<(PathBuf, u64, u32)> = None;
+        let mut smallest_overshoot: Option<(PathBuf, u64, u32)> = None;
         let mut attempt_counter: u32 = 0;
 
         'ladder: for (rung_offset, &fps) in FPS_LADDER[start_idx..].iter().enumerate() {
@@ -1392,11 +1528,10 @@ async fn execute_export_inner(
                 } else {
                     req.encoding.cpu_used.min(2)
                 };
-                let fc = build_filter_complex(
+                let fc = build_filter_complex_multi(
                     req,
                     duration_sec,
-                    video_dims,
-                    mask_path.is_some(),
+                    &prepared_videos,
                     overlay_paths.len(),
                     fps,
                     has_alpha,
@@ -1412,8 +1547,7 @@ async fn execute_export_inner(
                     ffmpeg,
                     job_guard,
                     job_id,
-                    req.video.as_ref(),
-                    mask_path.as_deref(),
+                    &prepared_videos,
                     &overlay_paths,
                     &fc,
                     duration_sec,
@@ -1452,8 +1586,7 @@ async fn execute_export_inner(
                         ffmpeg,
                         job_guard,
                         job_id,
-                        req.video.as_ref(),
-                        mask_path.as_deref(),
+                        &prepared_videos,
                         &overlay_paths,
                         &fc,
                         duration_sec,
@@ -1496,14 +1629,21 @@ async fn execute_export_inner(
                         },
                     );
 
-                    last_file = Some((cand.clone(), sz, fps));
-                    if sz <= cap_bytes
-                        && best_valid_file
+                    // #12: Track smallest overshoot across all rungs instead of arbitrary last_file
+                    if sz <= cap_bytes {
+                        if best_valid_file
                             .as_ref()
                             .map(|(_, b, _)| sz > *b)
                             .unwrap_or(true)
+                        {
+                            best_valid_file = Some((cand.clone(), sz, fps));
+                        }
+                    } else if smallest_overshoot
+                        .as_ref()
+                        .map(|(_, b, _)| sz < *b)
+                        .unwrap_or(true)
                     {
-                        best_valid_file = Some((cand.clone(), sz, fps));
+                        smallest_overshoot = Some((cand.clone(), sz, fps));
                     }
 
                     match solve_next_bitrate(cur_kbps, sz, cap_bytes, sweet_min, fps, &mut bounds) {
@@ -1526,7 +1666,7 @@ async fn execute_export_inner(
             }
         }
 
-        if let Some((path, _, fps)) = best_valid_file.or(last_file) {
+        if let Some((path, _, fps)) = best_valid_file.or(smallest_overshoot) {
             chosen_file = path;
             chosen_fps = fps;
         }
@@ -1721,10 +1861,10 @@ mod tests {
         let d4 = solve_next_bitrate(1500, 25_200, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 30, &mut sat_bounds);
         assert_eq!(d4, SolverDecision::Saturated);
 
-        // 5. H6: Floor dead-loop guard at 10 fps / 12 kbps -> must Accept, NOT Retry(12)
+        // 5. #12: Floor dead-loop guard at 10 fps / 12 kbps while overshooting -> returns EscalateFps so 10 fps + denoise rung can run
         let mut floor_bounds = BitrateBounds::default();
         let d5 = solve_next_bitrate(12, 300_000, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 10, &mut floor_bounds);
-        assert_eq!(d5, SolverDecision::Accept);
+        assert_eq!(d5, SolverDecision::EscalateFps);
     }
 
     #[test]
@@ -1744,24 +1884,30 @@ mod tests {
 
     #[test]
     fn test_filter_complex_alpha_multiply_underlay_and_no_hqdn3d_on_alpha() {
+        let vid = ExportVideoSpec {
+            path: "clip.mp4".into(),
+            start_sec: 0.0,
+            duration_sec: 3.0,
+            timeline_start_sec: 0.0,
+            timeline_end_sec: Some(3.0),
+            z_order: 0,
+            speed: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            opacity: 0.8,
+            mask_kind: "circle".into(),
+            mask_radius_px: 0.0,
+        };
         let req = ExportStickerRequest {
+            job_id: None,
             output_path: None,
             suggested_name: Some("badge".to_string()),
-            video: Some(ExportVideoSpec {
-                path: "clip.mp4".into(),
-                start_sec: 0.0,
-                duration_sec: 3.0,
-                speed: 1.0,
-                pan_x: 0.0,
-                pan_y: 0.0,
-                zoom: 1.0,
-                rotation_deg: 0.0,
-                flip_h: false,
-                flip_v: false,
-                opacity: 0.8,
-                mask_kind: "circle".into(),
-                mask_radius_px: 0.0,
-            }),
+            video: Some(vid.clone()),
+            videos: vec![],
             duration_sec: 3.0,
             canvas_bg: ExportCanvasBg {
                 mode: "transparent".to_string(),
@@ -1773,12 +1919,14 @@ mod tests {
                     start_sec: 0.0,
                     end_sec: 3.0,
                     behind_video: true,
+                    z_order: 0,
                 },
                 ExportOverlaySpec {
                     png_base64: String::new(),
                     start_sec: 0.5,
                     end_sec: 2.5,
                     behind_video: false,
+                    z_order: 0,
                 },
             ],
             encoding: ExportEncodingConfig {
@@ -1795,7 +1943,15 @@ mod tests {
                 two_pass: true,
             },
         };
-        let fc = build_filter_complex(&req, 3.0, Some((1080, 1920)), true, 2, 10, true, true);
+        let pvs = vec![PreparedVideoInput {
+            spec: vid,
+            dims: (1080, 1920),
+            has_alpha: false,
+            mask_path: Some(PathBuf::from("mask_0.png")),
+            tl_start: 0.0,
+            tl_end: 3.0,
+        }];
+        let fc = build_filter_complex_multi(&req, 3.0, &pvs, 2, 10, true, true);
         // C3: setsar=1
         assert!(fc.contains("setsar=1"));
         // C4: alpha multiply instead of destructive overwrite
@@ -1803,21 +1959,175 @@ mod tests {
         assert!(fc.contains("blend=all_mode=multiply"));
         // C5: hqdn3d MUST NOT appear when has_alpha == true
         assert!(!fc.contains("hqdn3d"));
-        // C6: underlay [stage_ul_0] composited BEFORE video [stage_v], front overlay AFTER
-        let pos_ul = fc.find("[stage_ul_0]").unwrap();
-        let pos_v = fc.find("[stage_v]").unwrap();
-        let pos_ov = fc.find("[stage_ov_1]").unwrap();
+        // C6: underlay composited BEFORE video, front overlay AFTER
+        let pos_ul = fc.find("[stage_ov_0_0]").unwrap();
+        let pos_v = fc.find("[stage_v_0_1]").unwrap();
+        let pos_ov = fc.find("[stage_ov_1_2]").unwrap();
         assert!(pos_ul < pos_v && pos_v < pos_ov);
         // L1: unrotated full-cover video skips pad completely!
         assert!(!fc.contains(",pad="));
     }
 
     #[test]
-    fn test_resolve_output_path_dots_and_reserved_names() {
+    fn test_build_filter_complex_multi_video_sequential_and_pip() {
+        let clip_a = ExportVideoSpec {
+            path: "a.mp4".into(),
+            start_sec: 1.0,
+            duration_sec: 3.0,
+            timeline_start_sec: 0.0,
+            timeline_end_sec: Some(3.0),
+            z_order: 10,
+            speed: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            opacity: 1.0,
+            mask_kind: "none".into(),
+            mask_radius_px: 0.0,
+        };
+        let clip_b = ExportVideoSpec {
+            path: "b.mp4".into(),
+            start_sec: 0.0,
+            duration_sec: 3.0,
+            timeline_start_sec: 3.0,
+            timeline_end_sec: Some(6.0),
+            z_order: 10,
+            speed: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            opacity: 1.0,
+            mask_kind: "none".into(),
+            mask_radius_px: 0.0,
+        };
+        let pip = ExportVideoSpec {
+            path: "pip.gif".into(),
+            start_sec: 0.0,
+            duration_sec: 4.0,
+            timeline_start_sec: 1.0,
+            timeline_end_sec: Some(5.0),
+            z_order: 30,
+            speed: 1.0,
+            pan_x: 110.0,
+            pan_y: -110.0,
+            zoom: 0.45,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            opacity: 1.0,
+            mask_kind: "circle".into(),
+            mask_radius_px: 0.0,
+        };
+        let req = ExportStickerRequest {
+            job_id: None,
+            output_path: None,
+            suggested_name: Some("multi".into()),
+            video: None,
+            videos: vec![clip_a.clone(), clip_b.clone(), pip.clone()],
+            duration_sec: 6.0,
+            canvas_bg: ExportCanvasBg {
+                mode: "transparent".into(),
+                color: "#000000".into(),
+            },
+            overlays: vec![
+                ExportOverlaySpec {
+                    png_base64: String::new(),
+                    start_sec: 0.0,
+                    end_sec: 6.0,
+                    behind_video: false,
+                    z_order: 20, // Between main video (10) and PiP video (30)!
+                },
+                ExportOverlaySpec {
+                    png_base64: String::new(),
+                    start_sec: 2.0,
+                    end_sec: 5.5,
+                    behind_video: false,
+                    z_order: 40, // Above PiP video (30)!
+                },
+            ],
+            encoding: ExportEncodingConfig {
+                mode: "auto_fit".into(),
+                target_max_bytes: SAFE_CAP_BYTES,
+                sweet_spot_min_bytes: SWEET_SPOT_MIN_BYTES,
+                long_sticker_mode: true,
+                patch_duration_ms: 420.69,
+                manual_crf: None,
+                manual_bitrate_kbps: None,
+                manual_fps: None,
+                cpu_used: 2,
+                scaling_algo: "lanczos".into(),
+                two_pass: true,
+            },
+        };
+        let pvs = vec![
+            PreparedVideoInput {
+                spec: clip_a,
+                dims: (1080, 1920),
+                has_alpha: false,
+                mask_path: None,
+                tl_start: 0.0,
+                tl_end: 3.0,
+            },
+            PreparedVideoInput {
+                spec: clip_b,
+                dims: (1080, 1920),
+                has_alpha: false,
+                mask_path: None,
+                tl_start: 3.0,
+                tl_end: 6.0,
+            },
+            PreparedVideoInput {
+                spec: pip,
+                dims: (512, 512),
+                has_alpha: true,
+                mask_path: Some(PathBuf::from("mask_2.png")),
+                tl_start: 1.0,
+                tl_end: 5.0,
+            },
+        ];
+        // Sequential full-cover opaque clips cover [0..6s] -> opaque yuv420p optimization works!
+        assert!(!export_needs_alpha_multi(&req, &pvs, 6.0));
+
+        let fc = build_filter_complex_multi(&req, 6.0, &pvs, 2, 24, false, false);
+        // Sequential clip B shifts PTS by +3.0/TB and PiP shifts PTS by +1.0/TB
+        assert!(fc.contains("+3.000000/TB"));
+        assert!(fc.contains("+1.000000/TB"));
+        // PiP mask uses input [3:v] (inputs 0=a, 1=b, 2=pip, 3=mask_2, 4=ov0, 5=ov1)
+        assert!(fc.contains("[3:v]fps=24,format=gray[vm_2]"));
+        assert!(fc.contains("[4:v]overlay=0:0:format=rgb"));
+        assert!(fc.contains("[5:v]overlay=0:0:format=rgb:enable='between(t,2.0000,5.5000)'"));
+        // Exact ascending z_order: clip_a(10) -> clip_b(10) -> ov0(20) -> pip(30) -> ov1(40)
+        let p_a = fc.find("[stage_v_0_").unwrap();
+        let p_b = fc.find("[stage_v_1_").unwrap();
+        let p_ov0 = fc.find("[stage_ov_0_").unwrap();
+        let p_pip = fc.find("[stage_v_2_").unwrap();
+        let p_ov1 = fc.find("[stage_ov_1_").unwrap();
+        assert!(p_a < p_b && p_b < p_ov0 && p_ov0 < p_pip && p_pip < p_ov1);
+        assert!(fc.contains("eof_action=repeat:enable='gte(t,3.0000)*lte(t,6.0000)'"));
+        assert!(fc.contains("eof_action=repeat:enable='gte(t,0.0000)*lt(t,3.0000)'"));
+    }
+
+    #[test]
+    fn test_resolve_output_path_dots_reserved_and_project_guard() {
+        let root = std::env::temp_dir().join(format!("stickbox_out_test_{}", Uuid::new_v4()));
+        let paths = crate::paths::AppPaths::from_dirs(root.clone(), root.clone(), true);
+        let proj_assets = paths.projects_dir().join("prj_demo").join("assets");
+        std::fs::create_dir_all(&proj_assets).unwrap();
+        let proj_vid = proj_assets.join("v1_clip.mp4");
+        std::fs::write(&proj_vid, b"dummy").unwrap();
+
         let mut req = ExportStickerRequest {
+            job_id: None,
             output_path: Some("C:\\out\\clip.v2".into()),
             suggested_name: None,
             video: None,
+            videos: vec![],
             duration_sec: 1.0,
             canvas_bg: ExportCanvasBg {
                 mode: "transparent".into(),
@@ -1838,17 +2148,43 @@ mod tests {
                 two_pass: true,
             },
         };
-        let settings = AppSettings::default();
+        let mut settings = AppSettings::default();
         assert_eq!(
-            resolve_output_path(&req, &settings),
+            resolve_output_path(&req, &settings, &paths),
             PathBuf::from("C:\\out\\clip.v2.webm")
         );
         req.output_path = Some("C:\\out\\clip.WEBM".into());
         assert_eq!(
-            resolve_output_path(&req, &settings),
+            resolve_output_path(&req, &settings, &paths),
             PathBuf::from("C:\\out\\clip.WEBM")
         );
+
+        // #4: SameFolder on a project-owned video MUST fall back to Desktop, NOT projects/<id>/assets!
+        req.output_path = None;
+        req.video = Some(ExportVideoSpec {
+            path: proj_vid.to_string_lossy().to_string(),
+            start_sec: 0.0,
+            duration_sec: 1.0,
+            timeline_start_sec: 0.0,
+            timeline_end_sec: Some(1.0),
+            z_order: 0,
+            speed: 1.0,
+            pan_x: 0.0,
+            pan_y: 0.0,
+            zoom: 1.0,
+            rotation_deg: 0.0,
+            flip_h: false,
+            flip_v: false,
+            opacity: 1.0,
+            mask_kind: "none".into(),
+            mask_radius_px: 0.0,
+        });
+        settings.export_destination = OutputDestination::SameFolder;
+        let resolved = resolve_output_path(&req, &settings, &paths);
+        assert!(!is_inside_dir(resolved.parent().unwrap(), &paths.projects_dir()));
+
         assert_eq!(sanitize_stem("CON"), "CON_file");
         assert_eq!(sanitize_stem("hello\x07world"), "helloworld");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

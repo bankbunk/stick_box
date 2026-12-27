@@ -192,7 +192,7 @@ unsafe fn read_localized_en_us(
 }
 
 #[cfg(windows)]
-fn enumerate_dwrite(full_enrichment: bool) -> Result<Vec<SystemFontInfo>, String> {
+fn enumerate_dwrite(full_enrichment: bool, check_for_updates: bool) -> Result<Vec<SystemFontInfo>, String> {
     use windows::Win32::Foundation::BOOL;
     use windows::Win32::Graphics::DirectWrite::{
         DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, DWRITE_FACTORY_TYPE_SHARED,
@@ -203,7 +203,7 @@ fn enumerate_dwrite(full_enrichment: bool) -> Result<Vec<SystemFontInfo>, String
             .map_err(|e| format!("DWriteCreateFactory failed: {e}"))?;
         let mut collection: Option<IDWriteFontCollection> = None;
         factory
-            .GetSystemFontCollection(&mut collection, BOOL(0))
+            .GetSystemFontCollection(&mut collection, BOOL(if check_for_updates { 1 } else { 0 }))
             .map_err(|e| format!("GetSystemFontCollection failed: {e}"))?;
         let collection =
             collection.ok_or_else(|| "DirectWrite returned null font collection".to_string())?;
@@ -286,22 +286,22 @@ fn enumerate_dwrite(full_enrichment: bool) -> Result<Vec<SystemFontInfo>, String
 }
 
 #[cfg(windows)]
-pub fn enumerate_dwrite_families_fast() -> Result<Vec<SystemFontInfo>, String> {
-    enumerate_dwrite(false)
+pub fn enumerate_dwrite_families_fast(check_for_updates: bool) -> Result<Vec<SystemFontInfo>, String> {
+    enumerate_dwrite(false, check_for_updates)
 }
 
 #[cfg(windows)]
-pub fn enumerate_dwrite_families_full() -> Result<Vec<SystemFontInfo>, String> {
-    enumerate_dwrite(true)
+pub fn enumerate_dwrite_families_full(check_for_updates: bool) -> Result<Vec<SystemFontInfo>, String> {
+    enumerate_dwrite(true, check_for_updates)
 }
 
 #[cfg(not(windows))]
-pub fn enumerate_dwrite_families_fast() -> Result<Vec<SystemFontInfo>, String> {
+pub fn enumerate_dwrite_families_fast(_check_for_updates: bool) -> Result<Vec<SystemFontInfo>, String> {
     Ok(default_fallback_fonts())
 }
 
 #[cfg(not(windows))]
-pub fn enumerate_dwrite_families_full() -> Result<Vec<SystemFontInfo>, String> {
+pub fn enumerate_dwrite_families_full(_check_for_updates: bool) -> Result<Vec<SystemFontInfo>, String> {
     Ok(default_fallback_fonts())
 }
 
@@ -378,28 +378,34 @@ pub async fn list_system_fonts(
                 *guard = Some(fonts.clone());
             }
             if !enriched {
-                spawn_tier2_enrichment(app, cache_path, fp);
+                spawn_tier2_enrichment(app, cache_path, fp, false);
             }
             return Ok(fonts);
         }
     }
 
-    // 3. Cold Tier-1 (~24 ms): immediate family names without opening TTF files
-    let fast_fonts = tokio::task::spawn_blocking(enumerate_dwrite_families_fast)
-        .await
-        .map_err(|e| format!("Font enumeration task failed: {e}"))??;
+    // 3. Cold Tier-1 (~24 ms): immediate family names without opening TTF files (#14: pass check_for_updates on force_refresh)
+    let fast_fonts =
+        tokio::task::spawn_blocking(move || enumerate_dwrite_families_fast(force_refresh))
+            .await
+            .map_err(|e| format!("Font enumeration task failed: {e}"))??;
 
     if let Ok(mut guard) = state.fonts_cache.write() {
         *guard = Some(fast_fonts.clone());
     }
 
     // 4. Spawn Tier-2 background enrichment (~1.6s once, then persisted to cache/fonts-cache.json)
-    spawn_tier2_enrichment(app, cache_path, fp);
+    spawn_tier2_enrichment(app, cache_path, fp, force_refresh);
 
     Ok(fast_fonts)
 }
 
-fn spawn_tier2_enrichment(app: AppHandle, cache_path: std::path::PathBuf, fp: FontsFingerprint) {
+fn spawn_tier2_enrichment(
+    app: AppHandle,
+    cache_path: std::path::PathBuf,
+    fp: FontsFingerprint,
+    check_for_updates: bool,
+) {
     if TIER2_ENRICH_IN_FLIGHT
         .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
         .is_err()
@@ -415,7 +421,9 @@ fn spawn_tier2_enrichment(app: AppHandle, cache_path: std::path::PathBuf, fp: Fo
         }
         let _guard = InFlightReset;
 
-        let Ok(Ok(enriched)) = tokio::task::spawn_blocking(enumerate_dwrite_families_full).await
+        let Ok(Ok(enriched)) =
+            tokio::task::spawn_blocking(move || enumerate_dwrite_families_full(check_for_updates))
+                .await
         else {
             return;
         };

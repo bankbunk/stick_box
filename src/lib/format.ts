@@ -2,7 +2,33 @@ import {
   TELEGRAM_MAX_BYTES,
   TELEGRAM_SAFE_CAP_BYTES,
   type ExportConfig,
+  type Layer,
+  type MediaAsset,
 } from '../types';
+
+export function isMultiVideoLayers(layers: readonly Layer[]): boolean {
+  let count = 0;
+  for (const l of layers) {
+    if (l.type === 'video') {
+      count += 1;
+      if (count > 1) return true;
+    }
+  }
+  return false;
+}
+
+export function getTimelineMaxSec(
+  layers: readonly Layer[],
+  activeVideoAsset: MediaAsset | null,
+  durationSec: number,
+): number {
+  const safeDur = Math.max(0.5, Number.isFinite(durationSec) ? durationSec : 3.0);
+  const vidDur = activeVideoAsset?.durationSec ?? 0;
+  if (isMultiVideoLayers(layers)) {
+    return Math.max(safeDur, vidDur);
+  }
+  return vidDur > 0 ? vidDur : safeDur;
+}
 
 export function clamp(value: number, min: number, max: number): number {
   if (Number.isNaN(value)) return min;
@@ -129,24 +155,18 @@ export function estimateQualityBudget(
   let estFps = 30;
   if (!hasVideo) {
     estFps = 10; // zero-video static/overlay fast path matches vp9_encoder.rs
+  } else if (dur <= 4.0 || effectiveKbps >= 420) {
+    estFps = 30;
+  } else if (dur <= 7.0 || effectiveKbps >= 280) {
+    estFps = 24;
+  } else if (dur <= 11.0 || effectiveKbps >= 185) {
+    estFps = 20;
+  } else if (dur <= 16.0 || effectiveKbps >= 125) {
+    estFps = 15;
+  } else if (dur <= 24.0 || effectiveKbps >= 85) {
+    estFps = 12;
   } else {
-    if (effectiveKbps >= 420) {
-      estFps = 30;
-    } else if (effectiveKbps >= 280) {
-      estFps = 24;
-    } else if (effectiveKbps >= 185) {
-      estFps = 20;
-    } else if (effectiveKbps >= 125) {
-      estFps = 15;
-    } else if (effectiveKbps >= 85) {
-      estFps = 12;
-    } else {
-      estFps = 10;
-    }
-    if (dur > 25) estFps = Math.min(estFps, 12);
-    else if (dur > 12) estFps = Math.min(estFps, 15);
-    else if (dur > 6) estFps = Math.min(estFps, 20);
-    else if (dur > 3.5) estFps = Math.min(estFps, 24);
+    estFps = 10;
   }
 
   let tier: QualityBudgetEstimate['tier'] = 'crisp';

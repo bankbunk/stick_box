@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useRef, useState, type CSSProperties } from 'react';
 import { Upload } from 'lucide-react';
 import { ExportPanel } from './components/ExportPanel';
 import { ExportPreviewModal } from './components/ExportPreviewModal';
@@ -11,8 +11,43 @@ import { StageCanvas } from './components/StageCanvas';
 import { TimelineDock } from './components/TimelineDock';
 import { TitleBar } from './components/TitleBar';
 import { bridge } from './lib/bridge';
+import { clamp, isMultiVideoLayers } from './lib/format';
 import { EditorProvider, useEditor } from './lib/store';
 import { useModalDialog } from './lib/useModalDialog';
+
+const LEFT_DOCK_MIN = 256;
+const LEFT_DOCK_MAX = 380;
+const RIGHT_DOCK_MIN = 288;
+const RIGHT_DOCK_MAX = 560;
+const STAGE_MIN_W = 440;
+const RESIZERS_W = 10; // two 5px vertical resizers
+
+function computeSmartRightDockWidth(viewportW: number): number {
+  if (viewportW >= 1600) return 410;
+  if (viewportW >= 1500) return 350;
+  return 300;
+}
+
+function clampDockWidthsForViewport(
+  rawLeft: number,
+  rawRight: number,
+  viewportW: number,
+): { left: number; right: number } {
+  let left = clamp(rawLeft, LEFT_DOCK_MIN, LEFT_DOCK_MAX);
+  let right = clamp(rawRight, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX);
+  const availForDocks = Math.max(LEFT_DOCK_MIN + RIGHT_DOCK_MIN, viewportW - STAGE_MIN_W - RESIZERS_W);
+  if (left + right > availForDocks) {
+    let overflow = left + right - availForDocks;
+    const shrinkRight = Math.min(overflow, right - RIGHT_DOCK_MIN);
+    right -= shrinkRight;
+    overflow -= shrinkRight;
+    if (overflow > 0) {
+      const shrinkLeft = Math.min(overflow, left - LEFT_DOCK_MIN);
+      left -= shrinkLeft;
+    }
+  }
+  return { left: Math.round(left), right: Math.round(right) };
+}
 
 function CloseConfirmDialog({
   open,
@@ -110,13 +145,20 @@ function UnsavedNewDialog({
 function StudioWorkspace() {
   const {
     state,
+    settings,
+    activeVideoAsset,
     toasts,
+    saveSettings,
     importPaths,
     pickAndImportMedia,
     addTextLayer,
     deleteLayer,
     duplicateLayer,
+    copySelectedLayer,
+    pasteLayerSmart,
+    splitLayerAtPlayhead,
     setTool,
+    seekPlayhead,
     stepFrame,
     togglePlayback,
     setTimeline,
@@ -133,7 +175,109 @@ function StudioWorkspace() {
   const [projectsMode, setProjectsMode] = useState<ProjectsModalMode>('browse');
   const [closeConfirmOpen, setCloseConfirmOpen] = useState(false);
   const [newConfirmOpen, setNewConfirmOpen] = useState(false);
+  const [viewportW, setViewportW] = useState<number>(() =>
+    typeof window !== 'undefined' ? window.innerWidth : 1320,
+  );
+  const [leftDockW, setLeftDockW] = useState<number>(272);
+  const [rightDockW, setRightDockW] = useState<number>(() =>
+    computeSmartRightDockWidth(typeof window !== 'undefined' ? window.innerWidth : 1320),
+  );
+  const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
   const toastRef = useRef<HTMLDivElement>(null);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const effectiveDocks = clampDockWidthsForViewport(leftDockW, rightDockW, viewportW);
+  const dockSizesRef = useRef({ left: effectiveDocks.left, right: effectiveDocks.right });
+  dockSizesRef.current = { left: effectiveDocks.left, right: effectiveDocks.right };
+
+  // Hydrate persisted dock widths from settings (or apply smart responsive defaults)
+  useEffect(() => {
+    if (typeof settings.leftDockWidth === 'number') {
+      setLeftDockW(clamp(settings.leftDockWidth, LEFT_DOCK_MIN, LEFT_DOCK_MAX));
+    } else {
+      setLeftDockW(272);
+    }
+    if (typeof settings.rightDockWidth === 'number') {
+      setRightDockW(clamp(settings.rightDockWidth, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX));
+    } else {
+      setRightDockW(computeSmartRightDockWidth(window.innerWidth));
+    }
+  }, [settings.leftDockWidth, settings.rightDockWidth]);
+
+  // Track viewport width to clamp rendered docks without clobbering saved preferences
+  useEffect(() => {
+    const onResize = () => {
+      setViewportW(window.innerWidth);
+      if (settingsRef.current.rightDockWidth == null) {
+        setRightDockW(computeSmartRightDockWidth(window.innerWidth));
+      }
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
+
+  const startDockResize = useCallback(
+    (side: 'left' | 'right', e: React.PointerEvent<HTMLDivElement>) => {
+      e.preventDefault();
+      const startX = e.clientX;
+      const startLeft = dockSizesRef.current.left;
+      const startRight = dockSizesRef.current.right;
+      setResizingSide(side);
+      document.body.style.cursor = 'col-resize';
+
+      const onMove = (ev: PointerEvent) => {
+        const dx = ev.clientX - startX;
+        if (side === 'left') {
+          const maxLeft = Math.max(
+            LEFT_DOCK_MIN,
+            Math.min(LEFT_DOCK_MAX, window.innerWidth - startRight - RESIZERS_W - STAGE_MIN_W),
+          );
+          const next = Math.round(clamp(startLeft + dx, LEFT_DOCK_MIN, maxLeft));
+          setLeftDockW(next);
+        } else {
+          const maxRight = Math.max(
+            RIGHT_DOCK_MIN,
+            Math.min(RIGHT_DOCK_MAX, window.innerWidth - startLeft - RESIZERS_W - STAGE_MIN_W),
+          );
+          const next = Math.round(clamp(startRight - dx, RIGHT_DOCK_MIN, maxRight));
+          setRightDockW(next);
+        }
+      };
+
+      const onEnd = () => {
+        window.removeEventListener('pointermove', onMove);
+        window.removeEventListener('pointerup', onEnd);
+        window.removeEventListener('pointercancel', onEnd);
+        document.body.style.cursor = '';
+        setResizingSide(null);
+        const cur = settingsRef.current;
+        void saveSettings({
+          ...cur,
+          leftDockWidth: dockSizesRef.current.left,
+          rightDockWidth: dockSizesRef.current.right,
+        });
+      };
+
+      window.addEventListener('pointermove', onMove);
+      window.addEventListener('pointerup', onEnd);
+      window.addEventListener('pointercancel', onEnd);
+    },
+    [saveSettings],
+  );
+
+  const resetDockWidth = useCallback(
+    (side: 'left' | 'right') => {
+      const cur = settingsRef.current;
+      if (side === 'left') {
+        setLeftDockW(272);
+        void saveSettings({ ...cur, leftDockWidth: null });
+      } else {
+        setRightDockW(computeSmartRightDockWidth(window.innerWidth));
+        void saveSettings({ ...cur, rightDockWidth: null });
+      }
+    },
+    [saveSettings],
+  );
 
   // Manage top-layer manual popover for toasts
   useEffect(() => {
@@ -255,15 +399,52 @@ function StudioWorkspace() {
           duplicateLayer(state.selectedLayerId);
           return;
         }
+        if (k === 'c' && state.selectedLayerId) {
+          e.preventDefault();
+          copySelectedLayer(state.selectedLayerId);
+          return;
+        }
+        if (k === 'v') {
+          e.preventDefault();
+          pasteLayerSmart();
+          return;
+        }
+        if (k === 'b' && state.selectedLayerId) {
+          e.preventDefault();
+          splitLayerAtPlayhead(state.selectedLayerId);
+          return;
+        }
         return;
       }
 
       if (isTextField || settingsOpen || projectsOpen) return;
 
+      // Blur any mouse-focused <button> when transport/navigation shortcuts run so stray focus rings never linger
+      const isTransportKey =
+        e.key === ' ' ||
+        e.key === 'ArrowLeft' ||
+        e.key === 'ArrowRight' ||
+        e.key === 'Home' ||
+        e.key === 'j' ||
+        e.key === 'J' ||
+        e.key === 'k' ||
+        e.key === 'K' ||
+        e.key === 'l' ||
+        e.key === 'L';
+      if (isTransportKey && document.activeElement instanceof HTMLButtonElement) {
+        document.activeElement.blur();
+      }
+
       switch (e.key) {
         case ' ':
           e.preventDefault();
           togglePlayback();
+          break;
+        case 'Home':
+          e.preventDefault();
+          seekPlayhead(
+            !isMultiVideoLayers(state.layers) && activeVideoAsset ? state.timeline.inSec : 0,
+          );
           break;
         case 'ArrowLeft':
           e.preventDefault();
@@ -293,6 +474,13 @@ function StudioWorkspace() {
             isPlaying: true,
             shuttleRate: state.timeline.shuttleRate >= 1 && state.timeline.isPlaying ? 2 : 1,
           });
+          break;
+        case 's':
+        case 'S':
+          if (state.selectedLayerId) {
+            e.preventDefault();
+            splitLayerAtPlayhead(state.selectedLayerId);
+          }
           break;
         case 'v':
         case 'V':
@@ -338,6 +526,8 @@ function StudioWorkspace() {
     state.layers,
     state.timeline.isPlaying,
     state.timeline.shuttleRate,
+    state.timeline.inSec,
+    activeVideoAsset,
     settingsOpen,
     projectsOpen,
     openProjects,
@@ -347,6 +537,10 @@ function StudioWorkspace() {
     undo,
     redo,
     duplicateLayer,
+    copySelectedLayer,
+    pasteLayerSmart,
+    splitLayerAtPlayhead,
+    seekPlayhead,
     togglePlayback,
     stepFrame,
     setTimeline,
@@ -355,8 +549,13 @@ function StudioWorkspace() {
     deleteLayer,
   ]);
 
+  const shellStyle = {
+    '--left-dock-w': `${effectiveDocks.left}px`,
+    '--right-dock-w': `${effectiveDocks.right}px`,
+  } as CSSProperties;
+
   return (
-    <div className="studio-shell">
+    <div className="studio-shell" style={shellStyle}>
       <TitleBar
         onOpenProjects={openProjects}
         onOpenSettings={openSettings}
@@ -369,9 +568,29 @@ function StudioWorkspace() {
         <ExportPanel onOpenFfmpegSettings={() => openSettings('updates')} />
       </aside>
 
+      <div
+        className={`dock-resizer left${resizingSide === 'left' ? ' dragging' : ''}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize left dock"
+        title="Drag to resize Media Bin & Export panel (double-click to reset)"
+        onPointerDown={(e) => startDockResize('left', e)}
+        onDoubleClick={() => resetDockWidth('left')}
+      />
+
       <main className="dock-stage" aria-label="Sticker Canvas Workspace">
         <StageCanvas />
       </main>
+
+      <div
+        className={`dock-resizer right${resizingSide === 'right' ? ' dragging' : ''}`}
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize right dock"
+        title="Drag to resize Properties & Layers panel (double-click to reset)"
+        onPointerDown={(e) => startDockResize('right', e)}
+        onDoubleClick={() => resetDockWidth('right')}
+      />
 
       <aside className="dock-right" aria-label="Properties and Layers">
         <div className="right-top">

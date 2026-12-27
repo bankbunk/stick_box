@@ -1,4 +1,4 @@
-import { useId, useRef, useState } from 'react';
+import { useEffect, useId, useRef, useState } from 'react';
 import {
   ArrowDownToLine,
   FolderOpen,
@@ -10,6 +10,7 @@ import {
 import { bridge } from '../lib/bridge';
 import { formatBytes } from '../lib/format';
 import { useEditor } from '../lib/store';
+import { useAnchoredPopover } from '../lib/useAnchoredPopover';
 import { useModalDialog } from '../lib/useModalDialog';
 import type {
   AppSettings,
@@ -31,17 +32,17 @@ interface SettingsDialogProps {
 
 const SHORTCUTS: Array<[string, string]> = [
   ['Space', 'Play / Pause sticker loop'],
+  ['Home', 'Jump playhead to loop start'],
   ['← / →', 'Step 1 frame backward / forward'],
   ['Shift + ← / →', 'Step 10 frames backward / forward'],
   ['J / K / L', 'Shuttle reverse / pause / forward'],
-  ['V', 'Select & Transform tool'],
-  ['H', 'Video Pan & Crop tool'],
-  ['T', 'Add Text layer'],
-  ['U', 'Shape tool'],
-  ['P', 'Freehand Pen / Brush tool'],
-  ['I', 'Import Image overlay'],
-  ['Ctrl + Z / Y', 'Undo / Redo'],
+  ['Ctrl + B / S', 'Split selected clip at playhead'],
+  ['Ctrl + C / V', 'Copy / Smart paste next on lane'],
+  ['Alt + Drag', 'Duplicate clip on canvas or timeline'],
   ['Ctrl + D', 'Duplicate selected layer'],
+  ['Ctrl + Z / Y', 'Undo / Redo'],
+  ['V / H', 'Select / Video Pan & Crop tool'],
+  ['T / U / P / I', 'Text / Shape / Pen / Image overlay'],
   ['Delete', 'Delete selected layer'],
   ['Ctrl + S', 'Save project'],
   ['Ctrl + Shift + S', 'Save project as…'],
@@ -66,20 +67,38 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
   } = useEditor();
 
   const [checkingApp, setCheckingApp] = useState(false);
+  const [installingApp, setInstallingApp] = useState(false);
   const [appUpdate, setAppUpdate] = useState<UpdateInfo | null>(null);
   const [appMsg, setAppMsg] = useState<string | null>(null);
 
   const [checkingFfmpeg, setCheckingFfmpeg] = useState(false);
   const [ffmpegInfo, setFfmpegInfo] = useState<FfmpegUpdateInfo | null>(null);
   const [ffmpegMsg, setFfmpegMsg] = useState<string | null>(null);
+  const [customDirDraft, setCustomDirDraft] = useState<string>(settings.customOutputDir ?? '');
+  const reinstallPop = useAnchoredPopover({ align: 'end' });
+
+  useEffect(() => {
+    setCustomDirDraft(settings.customOutputDir ?? '');
+  }, [settings.customOutputDir]);
 
   const patch = (partial: Partial<AppSettings>) => {
     void saveSettings({ ...settings, ...partial });
   };
 
+  const commitCustomDir = () => {
+    const trimmed = customDirDraft.trim();
+    const nextVal = trimmed.length > 0 ? trimmed : null;
+    if (nextVal !== (settings.customOutputDir ?? null)) {
+      patch({ customOutputDir: nextVal });
+    }
+  };
+
   const browseCustomDir = async () => {
     const dir = await bridge.pickOutputFolder('Select default sticker export folder');
-    if (dir) patch({ customOutputDir: dir, exportDestination: 'custom' });
+    if (dir) {
+      setCustomDirDraft(dir);
+      patch({ customOutputDir: dir, exportDestination: 'custom' });
+    }
   };
 
   const handleCheckApp = async () => {
@@ -101,11 +120,14 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
   };
 
   const handleInstallApp = async () => {
+    if (installingApp) return;
+    setInstallingApp(true);
     try {
-      setAppMsg('Launching Stick Box Updater…');
+      setAppMsg('Downloading update & launching Stick Box Updater…');
       await bridge.installAppUpdate();
     } catch (e) {
       setAppMsg(`Failed to start updater: ${String(e)}`);
+      setInstallingApp(false);
     }
   };
 
@@ -127,10 +149,9 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
     }
   };
 
-  const handleUpdateFfmpeg = async () => {
+  const handleUpdateFfmpeg = async (force = false) => {
     setCheckingFfmpeg(true);
-    const force = !ffmpegInfo?.updateAvailable;
-    setFfmpegMsg(force ? 'Downloading & repairing FFmpeg…' : 'Downloading & updating FFmpeg…');
+    setFfmpegMsg(force ? 'Reinstalling local FFmpeg binaries…' : 'Downloading & installing FFmpeg…');
     try {
       const res = await bridge.updateFfmpeg(force);
       setFfmpegMsg(res.message);
@@ -146,7 +167,7 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
   return (
     <dialog
       ref={ref}
-      className="studio-dialog"
+      className="studio-dialog settings-wide"
       aria-labelledby={titleId}
       {...({ closedby: 'any' } as Record<string, string>)}
     >
@@ -228,9 +249,15 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
                 <div className="row">
                   <input
                     className="input mono"
-                    value={settings.customOutputDir ?? ''}
+                    value={customDirDraft}
                     placeholder="D:\Stickers"
-                    onChange={(e) => patch({ customOutputDir: e.target.value || null })}
+                    onChange={(e) => setCustomDirDraft(e.target.value)}
+                    onBlur={commitCustomDir}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter') {
+                        e.currentTarget.blur();
+                      }
+                    }}
                   />
                   <button type="button" className="btn" onClick={browseCustomDir}>
                     <FolderOpen size={13} />
@@ -392,7 +419,7 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
                   <button
                     type="button"
                     className="btn btn-sm btn-soft"
-                    disabled={checkingApp}
+                    disabled={checkingApp || installingApp}
                     onClick={handleCheckApp}
                   >
                     <RefreshCw size={12} />
@@ -402,15 +429,29 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
                     <button
                       type="button"
                       className="btn btn-sm btn-ink"
+                      disabled={installingApp}
                       onClick={handleInstallApp}
                     >
                       <ArrowDownToLine size={12} />
-                      <span>Install v{appUpdate.latestVersion}</span>
+                      <span>
+                        {installingApp ? 'Installing…' : `Install v${appUpdate.latestVersion}`}
+                      </span>
                     </button>
                   )}
                 </div>
               </div>
               {appMsg && <div className="muted" style={{ fontSize: 11.5 }}>{appMsg}</div>}
+              {taskProgress && taskProgress.kind === 'app_update' && (
+                <div className="stack-xs" style={{ marginTop: 4 }}>
+                  <div className="row-between" style={{ fontSize: 11 }}>
+                    <span>{taskProgress.message}</span>
+                    <span className="mono">{Math.round(taskProgress.pct)}%</span>
+                  </div>
+                  <div className="export-bar-track">
+                    <div className="export-bar-fill" style={{ width: `${taskProgress.pct}%` }} />
+                  </div>
+                </div>
+              )}
               <label className="check-line" style={{ marginTop: 4 }}>
                 <input
                   type="checkbox"
@@ -422,9 +463,19 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
             </div>
 
             <div className="info-card">
-              <div className="row-between">
-                <span className="section-label">FFmpeg Runtime (VP9 + H.264)</span>
-                <div className="row">
+              <div className="row-between" style={{ alignItems: 'flex-start' }}>
+                <div className="stack-xs" style={{ gap: 2, minWidth: 0 }}>
+                  <span className="section-label">FFmpeg (VP9 + H.264)</span>
+                  <span className="mono" style={{ fontSize: 11, color: 'var(--ink-muted)' }}>
+                    {system?.ffmpegReady
+                      ? `${system.ffmpegVersion || 'Installed'} · VP9 & H.264 ready`
+                      : 'Not installed in ./bin'}
+                  </span>
+                  <span style={{ fontSize: 10.5, color: 'var(--ink-subtle)' }}>
+                    Stored locally inside ./bin (portable — never touches system PATH).
+                  </span>
+                </div>
+                <div className="row" style={{ flexShrink: 0 }}>
                   <button
                     type="button"
                     className="btn btn-sm btn-soft"
@@ -432,21 +483,81 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
                     onClick={handleCheckFfmpeg}
                   >
                     <RefreshCw size={12} />
-                    <span>Check</span>
+                    <span>{checkingFfmpeg ? 'Checking…' : 'Check'}</span>
                   </button>
-                  <button
-                    type="button"
-                    className="btn btn-sm"
-                    disabled={checkingFfmpeg}
-                    onClick={handleUpdateFfmpeg}
-                  >
-                    <ArrowDownToLine size={12} />
-                    <span>{ffmpegInfo?.updateAvailable ? 'Update FFmpeg' : 'Install / Repair'}</span>
-                  </button>
+                  {!system?.ffmpegReady && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ink"
+                      disabled={checkingFfmpeg}
+                      onClick={() => handleUpdateFfmpeg(false)}
+                    >
+                      <ArrowDownToLine size={12} />
+                      <span>Install FFmpeg</span>
+                    </button>
+                  )}
+                  {system?.ffmpegReady && ffmpegInfo?.updateAvailable && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ink"
+                      disabled={checkingFfmpeg}
+                      onClick={() => handleUpdateFfmpeg(false)}
+                    >
+                      <ArrowDownToLine size={12} />
+                      <span>Update FFmpeg</span>
+                    </button>
+                  )}
+                  {system?.ffmpegReady && !ffmpegInfo?.updateAvailable && (
+                    <>
+                      <button
+                        ref={reinstallPop.triggerRef}
+                        id={reinstallPop.triggerId}
+                        type="button"
+                        className="btn btn-icon btn-ghost"
+                        disabled={checkingFfmpeg}
+                        style={reinstallPop.triggerStyle}
+                        popoverTarget={reinstallPop.popoverId}
+                        title="Reinstall / Repair local FFmpeg"
+                        aria-label="Reinstall FFmpeg"
+                      >
+                        <RotateCcw size={12} />
+                      </button>
+                      <div
+                        ref={reinstallPop.popoverRef}
+                        id={reinstallPop.popoverId}
+                        className={`pop-panel confirm-pop ${reinstallPop.alignClass}`}
+                        style={reinstallPop.popoverStyle}
+                        {...({ popover: 'auto' } as Record<string, string>)}
+                      >
+                        <div className="confirm-pop-text">
+                          Re-download &amp; reinstall local ./bin FFmpeg binaries?
+                        </div>
+                        <div className="row" style={{ justifyContent: 'flex-end' }}>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-soft"
+                            onClick={() => reinstallPop.close()}
+                          >
+                            Cancel
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-ink"
+                            onClick={() => {
+                              reinstallPop.close();
+                              void handleUpdateFfmpeg(true);
+                            }}
+                          >
+                            Reinstall
+                          </button>
+                        </div>
+                      </div>
+                    </>
+                  )}
                 </div>
               </div>
               {ffmpegMsg && <div className="muted" style={{ fontSize: 11.5 }}>{ffmpegMsg}</div>}
-              {taskProgress && (
+              {taskProgress && taskProgress.kind === 'ffmpeg_update' && (
                 <div className="stack-xs" style={{ marginTop: 4 }}>
                   <div className="row-between" style={{ fontSize: 11 }}>
                     <span>{taskProgress.message}</span>
@@ -463,11 +574,11 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
 
         {tab === 'shortcuts' && (
           <div className="info-card">
-            <div className="grid-2" style={{ gap: '8px 16px' }}>
+            <div className="grid-2" style={{ gap: '9px 18px' }}>
               {SHORTCUTS.map(([keys, desc]) => (
-                <div key={keys} className="row-between" style={{ fontSize: 11.5 }}>
-                  <span className="muted">{desc}</span>
-                  <kbd className="kbd">{keys}</kbd>
+                <div key={keys} className="shortcut-row">
+                  <span className="shortcut-desc">{desc}</span>
+                  <kbd className="shortcut-kbd">{keys}</kbd>
                 </div>
               ))}
             </div>

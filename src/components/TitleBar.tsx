@@ -97,7 +97,15 @@ export function TitleBar({
             </svg>
           </span>
           <span>Stick Box</span>
-          <span className="ver-pill">v{system?.appVersion ?? '0.1.0'}</span>
+          <button
+            type="button"
+            className="ver-pill-btn"
+            onMouseDown={(e) => e.preventDefault()}
+            onClick={() => onOpenSettings('updates')}
+            title="Updates & System"
+          >
+            v{system?.appVersion ?? '0.1.0'}
+          </button>
         </div>
 
         <span className="tb-sep" aria-hidden="true" />
@@ -131,6 +139,7 @@ export function TitleBar({
         <button
           type="button"
           className="btn btn-sm btn-ghost btn-icon"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={onQuickSave}
           title="Save Project (Ctrl+S)"
           aria-label="Save Project"
@@ -140,6 +149,7 @@ export function TitleBar({
         <button
           type="button"
           className="btn btn-sm btn-ghost btn-icon"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={() => onOpenProjects('save-as')}
           title="Save Project As… (Ctrl+Shift+S)"
           aria-label="Save Project As"
@@ -149,6 +159,7 @@ export function TitleBar({
         <button
           type="button"
           className="btn btn-sm btn-ghost btn-icon"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={onRequestNewCanvas}
           title="New Blank Canvas (Ctrl+N)"
           aria-label="New Blank Canvas"
@@ -161,6 +172,7 @@ export function TitleBar({
         <button
           type="button"
           className="btn btn-sm btn-ghost btn-icon"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={undo}
           disabled={!canUndo}
           title="Undo (Ctrl+Z)"
@@ -171,6 +183,7 @@ export function TitleBar({
         <button
           type="button"
           className="btn btn-sm btn-ghost btn-icon"
+          onMouseDown={(e) => e.preventDefault()}
           onClick={redo}
           disabled={!canRedo}
           title="Redo (Ctrl+Y)"

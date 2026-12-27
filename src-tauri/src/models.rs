@@ -112,6 +112,18 @@ pub struct AppSettings {
     pub last_text_color: String,
     #[serde(default = "default_true", alias = "checkUpdatesOnStartup")]
     pub auto_check_updates: bool,
+    #[serde(default)]
+    pub window_width: Option<u32>,
+    #[serde(default)]
+    pub window_height: Option<u32>,
+    #[serde(default)]
+    pub window_maximized: bool,
+    #[serde(default)]
+    pub left_dock_width: Option<u32>,
+    #[serde(default)]
+    pub right_dock_width: Option<u32>,
+    #[serde(default)]
+    pub text_defaults: Option<Value>,
 }
 
 fn default_filename_suffix() -> String {
@@ -149,7 +161,7 @@ fn default_font_weight() -> u16 {
     700
 }
 fn default_font_size() -> f64 {
-    48.0
+    56.0
 }
 fn default_text_color() -> String {
     "#FFFFFF".to_string()
@@ -174,6 +186,12 @@ impl Default for AppSettings {
             last_font_size: default_font_size(),
             last_text_color: default_text_color(),
             auto_check_updates: true,
+            window_width: None,
+            window_height: None,
+            window_maximized: false,
+            left_dock_width: None,
+            right_dock_width: None,
+            text_defaults: None,
         }
     }
 }
@@ -281,6 +299,8 @@ pub struct PreparePlaybackAck {
     pub status: String,
     pub proxy_url: Option<String>,
     pub filmstrip: Option<FilmstripInfo>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -291,6 +311,8 @@ pub struct MediaProxyProgressEvent {
     pub pct: f64,
     pub proxy_url: Option<String>,
     pub filmstrip: Option<FilmstripInfo>,
+    #[serde(default)]
+    pub thumb_url: Option<String>,
     pub error: Option<String>,
 }
 
@@ -301,6 +323,12 @@ pub struct ExportVideoSpec {
     #[serde(default)]
     pub start_sec: f64,
     pub duration_sec: f64,
+    #[serde(default)]
+    pub timeline_start_sec: f64,
+    #[serde(default)]
+    pub timeline_end_sec: Option<f64>,
+    #[serde(default)]
+    pub z_order: i32,
     #[serde(default = "default_speed")]
     pub speed: f64,
     #[serde(default)]
@@ -357,6 +385,8 @@ pub struct ExportOverlaySpec {
     pub end_sec: f64,
     #[serde(default)]
     pub behind_video: bool,
+    #[serde(default)]
+    pub z_order: i32,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -394,11 +424,15 @@ fn default_export_mode() -> String {
 #[serde(rename_all = "camelCase")]
 pub struct ExportStickerRequest {
     #[serde(default)]
+    pub job_id: Option<String>,
+    #[serde(default)]
     pub output_path: Option<String>,
     #[serde(default, alias = "baseName")]
     pub suggested_name: Option<String>,
     #[serde(default)]
     pub video: Option<ExportVideoSpec>,
+    #[serde(default)]
+    pub videos: Vec<ExportVideoSpec>,
     pub duration_sec: f64,
     pub canvas_bg: ExportCanvasBg,
     #[serde(default)]
@@ -510,6 +544,8 @@ pub struct ProjectAssetRef {
     pub pix_fmt: Option<String>,
     #[serde(default)]
     pub has_alpha: bool,
+    #[serde(default)]
+    pub needs_proxy: Option<bool>,
     pub size_bytes: u64,
 }
 
@@ -586,6 +622,8 @@ pub struct AppState {
     pub assets: RwLock<HashMap<String, MediaAsset>>,
     pub active_exports: Mutex<HashMap<String, Arc<AtomicBool>>>,
     pub in_flight_proxies: Mutex<HashSet<String>>,
+    pub app_update_in_flight: AtomicBool,
+    pub ffmpeg_update_in_flight: AtomicBool,
     pub fonts_cache: RwLock<Option<Vec<SystemFontInfo>>>,
     pub cached_system: RwLock<Option<SystemProfile>>,
     pub last_preview_route: Mutex<Option<String>>,
@@ -601,10 +639,19 @@ impl AppState {
             assets: RwLock::new(HashMap::new()),
             active_exports: Mutex::new(HashMap::new()),
             in_flight_proxies: Mutex::new(HashSet::new()),
+            app_update_in_flight: AtomicBool::new(false),
+            ffmpeg_update_in_flight: AtomicBool::new(false),
             fonts_cache: RwLock::new(None),
             cached_system: RwLock::new(None),
             last_preview_route: Mutex::new(None),
         }
+    }
+
+    pub fn has_in_flight_proxies(&self) -> bool {
+        self.in_flight_proxies
+            .lock()
+            .map(|s| !s.is_empty())
+            .unwrap_or(false)
     }
 
     pub fn has_active_exports(&self) -> bool {

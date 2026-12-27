@@ -130,9 +130,18 @@ impl AppPaths {
         let staged = self.exe_dir.join("StickBox-Updater.new.exe");
         let target = self.updater_exe();
         if staged.is_file() {
-            let _ = fs::remove_file(&target);
-            if fs::rename(&staged, &target).is_err() && fs::copy(&staged, &target).is_ok() {
-                let _ = fs::remove_file(&staged);
+            for attempt in 0..5u32 {
+                let _ = fs::remove_file(&target);
+                if fs::rename(&staged, &target).is_ok() {
+                    break;
+                }
+                if fs::copy(&staged, &target).is_ok() {
+                    let _ = fs::remove_file(&staged);
+                    break;
+                }
+                if attempt < 4 {
+                    std::thread::sleep(std::time::Duration::from_millis(100));
+                }
             }
         }
 
@@ -217,8 +226,9 @@ pub fn atomic_write_bytes(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let tmp = path.with_file_name(format!(".{fname}.{}.{seq}.tmp", std::process::id()));
     fs::write(&tmp, bytes).map_err(|e| format!("Failed writing {}: {e}", tmp.display()))?;
     if fs::rename(&tmp, path).is_err() {
-        fs::copy(&tmp, path).map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
+        let copy_res = fs::copy(&tmp, path);
         let _ = fs::remove_file(&tmp);
+        copy_res.map_err(|e| format!("Failed saving {}: {e}", path.display()))?;
     }
     Ok(())
 }

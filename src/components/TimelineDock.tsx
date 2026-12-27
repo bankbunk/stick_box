@@ -5,26 +5,44 @@ import {
   useRef,
   useState,
   type CSSProperties,
+  type MouseEvent as ReactMouseEvent,
   type PointerEvent as ReactPointerEvent,
   type WheelEvent as ReactWheelEvent,
 } from 'react';
 import {
   ChevronLeft,
   ChevronRight,
+  ClipboardPaste,
+  Copy,
+  Eye,
+  EyeOff,
   Film,
   Layers,
+  Lock,
+  Maximize2,
   Pause,
   Play,
   RotateCcw,
+  Scissors,
+  SkipBack,
+  Trash2,
+  Unlock,
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { clamp, formatTimecode } from '../lib/format';
+import {
+  clamp,
+  formatTimecode,
+  getTimelineMaxSec,
+  isMultiVideoLayers,
+} from '../lib/format';
 import { useEditor, type EditorSnapshot } from '../lib/store';
 import { StudioStepper } from './StudioStepper';
-import type { Layer } from '../types';
+import type { Layer, VideoLayer } from '../types';
 
 const LABEL_COL_W = 132;
+const LANE_ROW_H = 30;
+const SNAP_THRESHOLD_PX = 8;
 
 const TIMELINE_STYLES = `
 .sb-tl {
@@ -34,13 +52,13 @@ const TIMELINE_STYLES = `
   color: var(--ink, #2D2D2D);
   user-select: none;
   min-height: 176px;
-  max-height: 320px;
+  max-height: 360px;
   font-family: var(--font-sans, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif);
 }
 .sb-tl-bar {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   padding: 5px 10px;
   border-bottom: 1px solid var(--border-hair, #C8C2B4);
   background: var(--bg-panel, #E8E4D9);
@@ -81,6 +99,11 @@ const TIMELINE_STYLES = `
   transition: transform 60ms ease, box-shadow 60ms ease, background 100ms ease;
   white-space: nowrap;
   flex-shrink: 0;
+}
+.sb-tl-btn.play-fixed {
+  width: 96px;
+  min-width: 96px;
+  padding: 0 6px;
 }
 .sb-tl-btn:hover:not(:disabled) {
   background: var(--bg-hover, #E2DDD0);
@@ -179,7 +202,7 @@ const TIMELINE_STYLES = `
 .sb-tl-tc {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   height: 26px;
   padding: 0 7px;
   border-radius: var(--r-sm, 4px);
@@ -187,7 +210,7 @@ const TIMELINE_STYLES = `
   border: 1.5px solid var(--border-hair, #C8C2B4);
   font-family: var(--font-mono, monospace);
   font-variant-numeric: tabular-nums;
-  font-size: 11.5px;
+  font-size: 11px;
   font-weight: 700;
   color: var(--ink-strong, #1A1A1A);
   white-space: nowrap;
@@ -196,7 +219,7 @@ const TIMELINE_STYLES = `
 .sb-tl-tc-total {
   color: var(--ink-muted, #635F56);
   font-weight: 600;
-  font-size: 11px;
+  font-size: 10.5px;
   white-space: nowrap;
 }
 .sb-tl-field {
@@ -211,20 +234,35 @@ const TIMELINE_STYLES = `
   color: var(--ink-muted, #635F56);
   white-space: nowrap;
 }
+.sb-tl-stepper {
+  width: 72px;
+}
+.sb-tl-stepper.speed {
+  width: 88px;
+}
+.sb-tl-stepper .stepper-input-wrap {
+  padding: 0 4px 0 6px;
+}
 .sb-tl-zoom-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
+  gap: 3px;
   margin-left: auto;
   flex-shrink: 0;
 }
 input[type='range'].studio-range.sb-tl-zoom-range {
-  width: 56px;
-  flex: 0 0 56px;
+  width: 54px;
+  flex: 0 0 54px;
   accent-color: var(--ink, #2D2D2D);
   cursor: pointer;
 }
-@media (max-width: 1220px) {
+@media (max-width: 1300px) {
+  .sb-tl-stepper {
+    width: 68px;
+  }
+  .sb-tl-stepper.speed {
+    width: 84px;
+  }
   .sb-tl-bar {
     gap: 4px;
     padding: 5px 7px;
@@ -232,22 +270,37 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   .sb-tl-divider {
     display: none;
   }
+  .sb-tl-field-lbl {
+    font-size: 10px;
+  }
   .sb-tl-btn {
     padding: 0 6px;
     gap: 4px;
     font-size: 10px;
   }
+  .sb-tl-btn.play-fixed {
+    width: 88px;
+    min-width: 88px;
+  }
   .sb-tl-tc {
     padding: 0 5px;
-    font-size: 11px;
+    font-size: 10.5px;
   }
   .sb-tl-shuttle-btn {
     padding: 0 4px;
     font-size: 10px;
   }
   input[type='range'].studio-range.sb-tl-zoom-range {
-    width: 42px;
-    flex: 0 0 42px;
+    width: 38px;
+    flex: 0 0 38px;
+  }
+}
+@media (max-width: 1180px) {
+  .sb-tl-btn.layers-toggle .sb-tl-layers-lbl {
+    display: none;
+  }
+  .sb-tl-field-lbl-long {
+    display: none;
   }
 }
 .sb-tl-badge {
@@ -278,8 +331,12 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   display: flex;
   flex-direction: column;
   overflow: hidden;
+  padding-bottom: 12px;
 }
 .sb-tl-label-ruler {
+  position: sticky;
+  top: 0;
+  z-index: 6;
   height: 26px;
   display: flex;
   align-items: center;
@@ -305,25 +362,30 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   flex-shrink: 0;
 }
 .sb-tl-label-row {
-  height: 28px;
+  height: ${LANE_ROW_H}px;
   display: flex;
   align-items: center;
+  justify-content: space-between;
   gap: 5px;
   padding: 0 8px;
   border-bottom: 1px solid var(--border-soft, #DCD6C8);
-  font-size: 11px;
-  font-weight: 600;
-  cursor: pointer;
+  font-size: 10.5px;
+  font-weight: 700;
+  color: var(--ink-muted, #635F56);
   flex-shrink: 0;
   overflow: hidden;
 }
-.sb-tl-label-row:hover {
-  background: var(--bg-hover, #E2DDD0);
-}
-.sb-tl-label-row.selected {
-  background: var(--bg-surface, #FFFFFF);
+.sb-tl-label-row.selected-lane {
+  background: rgba(25, 118, 210, 0.08);
   color: var(--selection, #1976D2);
-  font-weight: 700;
+}
+.sb-tl-label-row.drop-lane {
+  background: rgba(25, 118, 210, 0.16);
+  color: var(--selection, #1976D2);
+}
+.sb-tl-label-row.new-lane {
+  font-style: italic;
+  color: var(--ink-subtle, #8C867B);
 }
 .sb-tl-scroll {
   flex: 1 1 auto;
@@ -474,9 +536,18 @@ input[type='range'].studio-range.sb-tl-zoom-range {
 }
 .sb-tl-layer-track {
   position: relative;
-  height: 28px;
+  height: ${LANE_ROW_H}px;
   border-bottom: 1px solid var(--border-soft, #DCD6C8);
   background: var(--bg-paper, #F3F0E8);
+  transition: background 80ms ease;
+}
+.sb-tl-layer-track.drop-target {
+  background: rgba(25, 118, 210, 0.11);
+  box-shadow: inset 0 0 0 1.5px rgba(25, 118, 210, 0.45);
+}
+.sb-tl-layer-track.new-lane-drop {
+  background: rgba(25, 118, 210, 0.08);
+  border-bottom-style: dashed;
 }
 .sb-tl-layer-bar {
   position: absolute;
@@ -487,7 +558,7 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   background: var(--bg-surface, #FFFFFF);
   display: flex;
   align-items: center;
-  padding: 0 8px;
+  padding: 0 9px;
   font-size: 10px;
   font-weight: 700;
   color: var(--ink, #2D2D2D);
@@ -496,14 +567,18 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   white-space: nowrap;
   z-index: 3;
 }
+.sb-tl-layer-bar:active {
+  cursor: grabbing;
+}
 .sb-tl-layer-bar.selected {
   border-color: var(--selection, #1976D2);
-  background: rgba(25, 118, 210, 0.14);
+  box-shadow: 0 0 0 1.5px rgba(25, 118, 210, 0.35);
 }
 .sb-tl-layer-bar.type-text { background: #FFF3D6; }
 .sb-tl-layer-bar.type-shape { background: #FDE2E2; }
 .sb-tl-layer-bar.type-freehand { background: #E3F2FD; }
 .sb-tl-layer-bar.type-image { background: #E4F5E8; }
+.sb-tl-layer-bar.type-video { background: #E9E2F8; }
 .sb-tl-layer-bar.hidden-layer { opacity: 0.45; border-style: dashed; }
 .sb-tl-layer-handle {
   position: absolute;
@@ -511,13 +586,24 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   bottom: 0;
   width: 7px;
   cursor: ew-resize;
-  background: rgba(45,45,45,0.22);
+  background: rgba(45,45,45,0.20);
 }
 .sb-tl-layer-handle:hover {
   background: var(--accent, #D32F2F);
 }
 .sb-tl-layer-handle.left { left: 0; }
 .sb-tl-layer-handle.right { right: 0; }
+.sb-tl-snap-guide {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 1.5px;
+  background: var(--selection, #1976D2);
+  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.55);
+  z-index: 8;
+  pointer-events: none;
+  transform: translateX(-0.75px);
+}
 .sb-tl-playhead {
   position: absolute;
   top: 0;
@@ -554,6 +640,68 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   font-weight: 700;
   pointer-events: none;
 }
+.sb-ctx-menu {
+  position: fixed;
+  z-index: 1200;
+  min-width: 204px;
+  padding: 4px;
+  border: 2px solid var(--border-ink, #2D2D2D);
+  border-radius: var(--r-md, 6px);
+  background: var(--bg-surface, #FFFFFF);
+  color: var(--ink, #2D2D2D);
+  box-shadow: var(--shadow-popover, 4px 4px 0 rgba(45,45,45,0.18), 0 10px 26px rgba(45,45,45,0.16));
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+.sb-ctx-item {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 5px 8px;
+  border: none;
+  border-radius: 4px;
+  background: transparent;
+  color: var(--ink-strong, #1A1A1A);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  text-align: left;
+}
+.sb-ctx-item:hover:not(:disabled) {
+  background: var(--bg-paper, #F3F0E8);
+}
+.sb-ctx-item.danger {
+  color: var(--accent, #D32F2F);
+}
+.sb-ctx-item.danger:hover:not(:disabled) {
+  background: var(--accent, #D32F2F);
+  color: #FFFFFF;
+}
+.sb-ctx-item:disabled {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.sb-ctx-lbl {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+.sb-ctx-kbd {
+  font-family: var(--font-mono, monospace);
+  font-size: 10px;
+  color: var(--ink-muted, #635F56);
+}
+.sb-ctx-item.danger:hover:not(:disabled) .sb-ctx-kbd {
+  color: rgba(255,255,255,0.85);
+}
+.sb-ctx-sep {
+  height: 1px;
+  background: var(--border-soft, #DCD6C8);
+  margin: 3px 4px;
+}
 `;
 
 function pickMajorTickStep(pxPerSec: number): { major: number; minorDiv: number } {
@@ -583,6 +731,18 @@ function formatRulerSec(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
+function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd - 0.015 && bStart < aEnd - 0.015;
+}
+
+function preventButtonFocus(e: ReactMouseEvent<HTMLButtonElement>) {
+  e.preventDefault();
+}
+
+function blurButton(e: ReactMouseEvent<HTMLButtonElement>) {
+  e.currentTarget.blur();
+}
+
 export function TimelineDock() {
   const {
     state,
@@ -595,25 +755,40 @@ export function TimelineDock() {
     togglePlayback,
     updateLayer,
     selectLayer,
+    deleteLayer,
+    duplicateLayer,
+    duplicateLayerAt,
+    splitLayerAtPlayhead,
+    copySelectedLayer,
+    pasteLayerSmart,
     beginSnapshot,
     commitSnapshot,
   } = useEditor();
 
-  const { timeline, exportConfig, layers, selectedLayerId } = state;
+  const { timeline, exportConfig, layers, selectedLayerId, copiedLayer } = state;
+  const videoLayers = useMemo(
+    () => layers.filter((l): l is VideoLayer => l.type === 'video'),
+    [layers],
+  );
+  const isMultiVideo = isMultiVideoLayers(layers);
   const hasVideo = Boolean(activeVideoAsset && (activeVideoAsset.durationSec ?? 0) > 0);
   const fps = activeVideoAsset?.fps && activeVideoAsset.fps > 0 ? activeVideoAsset.fps : 30;
-  const totalSec = hasVideo
-    ? Math.max(0.5, activeVideoAsset!.durationSec!)
-    : Math.max(0.5, timeline.durationSec);
+  const totalSec = getTimelineMaxSec(layers, activeVideoAsset, timeline.durationSec);
   const maxStickerDur = exportConfig.longStickerMode ? 60.0 : 3.0;
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const labelsScrollRef = useRef<HTMLDivElement>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
+  const laneRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
+  const newLaneRowRef = useRef<HTMLDivElement | null>(null);
   const [viewportWidth, setViewportWidth] = useState(760);
   const [windowHeight, setWindowHeight] = useState(() =>
     typeof window !== 'undefined' ? window.innerHeight : 940,
   );
+  const [snapGuideSec, setSnapGuideSec] = useState<number | null>(null);
+  const [draggingClipId, setDraggingClipId] = useState<string | null>(null);
+  const [hoverLaneIdx, setHoverLaneIdx] = useState<number | null>(null);
+  const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; layerId: string } | null>(null);
 
   useEffect(() => {
     const onWinResize = () => setWindowHeight(window.innerHeight);
@@ -634,6 +809,21 @@ export function TimelineDock() {
     ro.observe(el);
     return () => ro.disconnect();
   }, []);
+
+  // Dismiss context menu on click-away or Escape
+  useEffect(() => {
+    if (!ctxMenu) return;
+    const onDown = () => setCtxMenu(null);
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setCtxMenu(null);
+    };
+    window.addEventListener('pointerdown', onDown);
+    window.addEventListener('keydown', onKey);
+    return () => {
+      window.removeEventListener('pointerdown', onDown);
+      window.removeEventListener('keydown', onKey);
+    };
+  }, [ctxMenu]);
 
   const trackWidth = Math.max(viewportWidth, Math.round(viewportWidth * timeline.zoom));
   const pxPerSec = trackWidth / totalSec;
@@ -657,19 +847,61 @@ export function TimelineDock() {
     }
   };
 
-  // Overlay layers shown top-to-bottom matching LayersPanel
-  const overlayLayers = useMemo(
-    () => layers.filter((l) => l.type !== 'video').reverse(),
-    [layers],
+  // Non-video overlay layers grouped into shared non-overlapping Premiere lanes (`trackIndex`)
+  const overlayLayers = useMemo(() => layers.filter((l) => l.type !== 'video'), [layers]);
+
+  const overlayLanes = useMemo(() => {
+    const laneMap = new Map<number, Layer[]>();
+    overlayLayers.forEach((layer, fallbackIdx) => {
+      const laneIdx = layer.trackIndex ?? fallbackIdx;
+      const bucket = laneMap.get(laneIdx) ?? [];
+      bucket.push(layer);
+      laneMap.set(laneIdx, bucket);
+    });
+    // Sort lane indices descending (higher trackIndex = visually higher Track row)
+    const keys = Array.from(laneMap.keys()).sort((a, b) => b - a);
+    return keys.map((laneIdx) => ({
+      laneIdx,
+      clips: (laneMap.get(laneIdx) ?? []).slice().sort((a, b) => a.startSec - b.startSec),
+    }));
+  }, [overlayLayers]);
+
+  const maxLaneIdx = useMemo(
+    () => overlayLanes.reduce((m, l) => Math.max(m, l.laneIdx), -1),
+    [overlayLanes],
   );
+  const newLaneIdx = maxLaneIdx + 1;
 
   // Clip trim window in source timeline seconds
-  const clipSourceSpan = hasVideo ? timeline.durationSec * timeline.speed : timeline.durationSec;
-  const inSec = hasVideo ? clamp(timeline.inSec, 0, Math.max(0, totalSec - 0.05)) : 0;
-  const outSec = hasVideo ? clamp(inSec + clipSourceSpan, inSec + 0.05, totalSec) : totalSec;
+  const clipSourceSpan =
+    hasVideo && !isMultiVideo ? timeline.durationSec * timeline.speed : timeline.durationSec;
+  const inSec =
+    hasVideo && !isMultiVideo ? clamp(timeline.inSec, 0, Math.max(0, totalSec - 0.05)) : 0;
+  const outSec =
+    hasVideo && !isMultiVideo ? clamp(inSec + clipSourceSpan, inSec + 0.05, totalSec) : timeline.durationSec;
 
   const startFrame = Math.round(inSec * fps);
-  const maxStartFrame = hasVideo ? Math.max(0, Math.floor((totalSec - 0.1) * fps)) : 0;
+  const maxStartFrame = hasVideo && !isMultiVideo ? Math.max(0, Math.floor((totalSec - 0.1) * fps)) : 0;
+  const endFrame = Math.round(outSec * fps);
+  const minEndFrame = Math.min(
+    Math.floor(totalSec * fps),
+    Math.ceil((inSec + 0.5 * (hasVideo && !isMultiVideo ? timeline.speed : 1)) * fps),
+  );
+  const maxEndFrame = Math.floor(
+    Math.min(totalSec, inSec + maxStickerDur * (hasVideo && !isMultiVideo ? timeline.speed : 1)) * fps,
+  );
+
+  // Relative playhead in sticker coordinates [0..durationSec]
+  const timelineSpeedFactor = hasVideo && !isMultiVideo ? timeline.speed : 1;
+  const clipSecToAbsSec = useCallback(
+    (clipSec: number) => (hasVideo && !isMultiVideo ? inSec + clipSec * timelineSpeedFactor : clipSec),
+    [hasVideo, isMultiVideo, inSec, timelineSpeedFactor],
+  );
+  const relPlayheadSec = clamp(
+    hasVideo && !isMultiVideo ? (timeline.playheadSec - inSec) / Math.max(0.25, timeline.speed) : timeline.playheadSec,
+    0,
+    timeline.durationSec,
+  );
 
   // Dynamic ruler ticks
   const ticks = useMemo(() => {
@@ -686,7 +918,7 @@ export function TimelineDock() {
     return list;
   }, [pxPerSec, totalSec]);
 
-  // Filmstrip tile slots (seamlessly renders both Stage-1 and Stage-2 sprite sheets)
+  // Filmstrip tile slots (Stage-1 -> Stage-2 sprite sheets)
   const filmstripCells = useMemo(() => {
     const fs = activeVideoAsset?.filmstrip;
     if (!fs || !fs.spriteUrl || fs.count <= 0) return null;
@@ -713,6 +945,63 @@ export function TimelineDock() {
     }
     return cells;
   }, [activeVideoAsset?.filmstrip, trackWidth]);
+
+  // Smart Preview / Pause handler: if paused at/past loop end, auto-reset to loop start and play!
+  const handlePreviewToggle = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    blurButton(e);
+    if (!timeline.isPlaying) {
+      const loopStart = hasVideo && !isMultiVideo ? inSec : 0;
+      const loopEnd = hasVideo && !isMultiVideo ? outSec : timeline.durationSec;
+      if (timeline.playheadSec >= loopEnd - 0.04 || timeline.playheadSec < loopStart - 0.04) {
+        setTimeline({ playheadSec: loopStart, isPlaying: true, shuttleRate: 1 }, false);
+        return;
+      }
+    }
+    togglePlayback();
+  };
+
+  const handleJumpToLoopStart = (e: ReactMouseEvent<HTMLButtonElement>) => {
+    blurButton(e);
+    const loopStart = hasVideo && !isMultiVideo ? inSec : 0;
+    setTimeline({ playheadSec: loopStart }, false);
+  };
+
+  // -------------------------------------------------------------------------
+  // Magnetic Snap Helper (in sticker clip seconds)
+  // -------------------------------------------------------------------------
+  const collectSnapTargets = useCallback(
+    (excludeLayerId: string): number[] => {
+      const set = new Set<number>([0, timeline.durationSec, Number(relPlayheadSec.toFixed(3))]);
+      for (const l of layers) {
+        if (l.id === excludeLayerId) continue;
+        set.add(Number(l.startSec.toFixed(3)));
+        set.add(Number(l.endSec.toFixed(3)));
+      }
+      return Array.from(set);
+    },
+    [layers, timeline.durationSec, relPlayheadSec],
+  );
+
+  const findMagneticSnap = useCallback(
+    (candidateClipSec: number, targets: number[], bypass: boolean): { value: number; snappedAbs: number | null } => {
+      if (bypass) return { value: candidateClipSec, snappedAbs: null };
+      const thresholdClipSec = SNAP_THRESHOLD_PX / (pxPerSec * timelineSpeedFactor);
+      let bestDist = thresholdClipSec;
+      let bestTarget: number | null = null;
+      for (const t of targets) {
+        const d = Math.abs(candidateClipSec - t);
+        if (d <= bestDist) {
+          bestDist = d;
+          bestTarget = t;
+        }
+      }
+      if (bestTarget !== null) {
+        return { value: bestTarget, snappedAbs: clipSecToAbsSec(bestTarget) };
+      }
+      return { value: candidateClipSec, snappedAbs: null };
+    },
+    [pxPerSec, timelineSpeedFactor, clipSecToAbsSec],
+  );
 
   // -------------------------------------------------------------------------
   // Pointer interactions: Playhead Scrubbing
@@ -743,9 +1032,7 @@ export function TimelineDock() {
       window.removeEventListener('pointercancel', onUp);
       if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
     };
-    const onUp = () => {
-      cleanup();
-    };
+    const onUp = () => cleanup();
     activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
@@ -759,7 +1046,7 @@ export function TimelineDock() {
     e: ReactPointerEvent<HTMLElement>,
     mode: 'move' | 'left' | 'right',
   ) => {
-    if (!hasVideo || e.button !== 0) return;
+    if (!hasVideo || isMultiVideo || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
     activeDragCleanupRef.current?.();
@@ -783,8 +1070,6 @@ export function TimelineDock() {
       setTimeline({ isPlaying: false }, false);
     }
 
-    // M13: recompute layer timing from initial snapshot so dragging short then wide
-    // never permanently stretches custom layer exit times.
     const syncLayersForDuration = (nextDur: number) => {
       for (const origL of snap.layers) {
         if (origL.type === 'video') continue;
@@ -809,7 +1094,6 @@ export function TimelineDock() {
         const nextIn = clamp(origIn + deltaSec, 0, maxIn);
         setTimeline({ inSec: Number(nextIn.toFixed(3)), playheadSec: Number(nextIn.toFixed(3)) }, false);
       } else if (mode === 'right') {
-        // H5: guarantee min <= max and respect available (totalSec - origIn) / speed
         const minOut = Math.min(totalSec, origIn + 0.5 * speed);
         const nextOut = clamp(origOut + deltaSec, minOut, totalSec);
         const maxPlayableDur = Math.max(0.5, (totalSec - origIn) / speed);
@@ -851,18 +1135,19 @@ export function TimelineDock() {
   };
 
   // -------------------------------------------------------------------------
-  // Pointer interactions: Per-Layer Timing Bar (start / end / move)
+  // Pointer interactions: Shared-Lane Overlay / Multi-Video Bar Drag
+  // Supports Horizontal + Vertical Cross-Lane Drag, Magnetic Snapping, & Alt+Drag Duplicate!
   // -------------------------------------------------------------------------
   const startLayerBarDrag = (
     e: ReactPointerEvent<HTMLElement>,
     layer: Layer,
     mode: 'move' | 'left' | 'right',
+    currentLaneIdx?: number,
   ) => {
     if (e.button !== 0 || layer.locked) return;
     e.preventDefault();
     e.stopPropagation();
     activeDragCleanupRef.current?.();
-    selectLayer(layer.id);
 
     const target = e.currentTarget;
     try {
@@ -871,35 +1156,180 @@ export function TimelineDock() {
       // Synthetic pointer events may lack an active pointer ID
     }
 
-    const snap: EditorSnapshot = beginSnapshot();
+    const isAltDuplicate = mode === 'move' && e.altKey && layer.type !== 'video';
+    let activeLayerId = layer.id;
+    let snap: EditorSnapshot | null = null;
+
+    if (isAltDuplicate) {
+      // Duplicate immediately (records 1 clean undo snapshot inside store) and drag the new copy
+      const cloned = duplicateLayerAt(layer.id, {
+        trackIndex: currentLaneIdx ?? layer.trackIndex ?? 0,
+      });
+      if (!cloned) return;
+      activeLayerId = cloned.id;
+    } else {
+      selectLayer(layer.id);
+      snap = beginSnapshot();
+    }
+
+    setDraggingClipId(activeLayerId);
+
     const startX = e.clientX;
     const origStart = layer.startSec;
     const origEnd = layer.endSec;
+    const origLane = currentLaneIdx ?? layer.trackIndex ?? 0;
     const clipDur = timeline.durationSec;
-    const speed = hasVideo ? timeline.speed : 1;
     const minSpan = 0.1;
+    const snapTargets = collectSnapTargets(isAltDuplicate ? '' : layer.id);
     let changed = false;
+    let pendingTargetLane: number | null = null;
+    let latestRange: { startSec: number; endSec: number } = {
+      startSec: origStart,
+      endSec: origEnd,
+    };
+
+    // Snapshot neighbor clips on every lane at drag start so horizontal clamping & collision checks are rock-solid
+    const sameLaneNeighbors =
+      layer.type === 'video'
+        ? []
+        : overlayLayers
+            .map((other, idx) => ({ other, lane: other.trackIndex ?? idx }))
+            .filter(({ other, lane }) => other.id !== activeLayerId && lane === origLane)
+            .map(({ other }) => other);
+
+    const leftNeighborEnd = sameLaneNeighbors.reduce(
+      (maxEnd, other) => (other.endSec <= origStart + 0.02 ? Math.max(maxEnd, other.endSec) : maxEnd),
+      0,
+    );
+    const rightNeighborStart = sameLaneNeighbors.reduce(
+      (minStart, other) =>
+        other.startSec >= origEnd - 0.02 ? Math.min(minStart, other.startSec) : minStart,
+      clipDur,
+    );
+
+    const laneFitsRange = (lane: number, s: number, end: number): boolean => {
+      if (layer.type === 'video') return true;
+      for (let i = 0; i < overlayLayers.length; i++) {
+        const other = overlayLayers[i];
+        if (other.id === activeLayerId) continue;
+        const otherLane = other.trackIndex ?? i;
+        if (otherLane === lane && rangesOverlap(s, end, other.startSec, other.endSec)) {
+          return false;
+        }
+      }
+      return true;
+    };
+
+    const findFreeLaneForRange = (s: number, end: number, preferred: number): number => {
+      if (laneFitsRange(preferred, s, end)) return preferred;
+      for (const { laneIdx } of overlayLanes) {
+        if (laneFitsRange(laneIdx, s, end)) return laneIdx;
+      }
+      return newLaneIdx;
+    };
+
+    const detectTargetLane = (clientY: number): number | null => {
+      if (layer.type === 'video' || mode !== 'move') return null;
+      for (const [laneIdx, rowEl] of laneRowRefs.current.entries()) {
+        const r = rowEl.getBoundingClientRect();
+        if (clientY >= r.top && clientY <= r.bottom) return laneIdx;
+      }
+      if (newLaneRowRef.current) {
+        const r = newLaneRowRef.current.getBoundingClientRect();
+        if (clientY >= r.top && clientY <= r.bottom + 24) return newLaneIdx;
+      }
+      return null;
+    };
 
     const onMove = (ev: PointerEvent) => {
       const deltaTimelineSec = (ev.clientX - startX) / pxPerSec;
-      const deltaClipSec = deltaTimelineSec / speed;
+      const deltaClipSec = deltaTimelineSec / timelineSpeedFactor;
+      const bypassSnap = ev.ctrlKey;
       changed = true;
 
       if (mode === 'move') {
         const span = origEnd - origStart;
-        const nextStart = clamp(origStart + deltaClipSec, 0, Math.max(0, clipDur - span));
-        const nextEnd = clamp(nextStart + span, minSpan, clipDur);
-        updateLayer(
-          layer.id,
-          { startSec: Number(nextStart.toFixed(2)), endSec: Number(nextEnd.toFixed(2)) },
-          false,
-        );
+        const candidateLane = detectTargetLane(ev.clientY);
+        const stayingOnOrigLane =
+          layer.type === 'video' || candidateLane === null || candidateLane === origLane;
+
+        let minAllowedStart = 0;
+        let maxAllowedStart = Math.max(0, clipDur - span);
+
+        // #16.3: When moving horizontally on the current lane (not Alt+Drag), clamp against
+        // adjacent neighbor clips on that lane instead of creating/removing lanes mid-drag!
+        if (stayingOnOrigLane && !isAltDuplicate && layer.type !== 'video') {
+          minAllowedStart = Math.min(origStart, leftNeighborEnd);
+          maxAllowedStart = Math.max(origStart, rightNeighborStart - span);
+        }
+
+        let nextStart = clamp(origStart + deltaClipSec, minAllowedStart, maxAllowedStart);
+        let nextEnd = clamp(nextStart + span, minSpan, clipDur);
+
+        // Magnetic snap: check both leading and trailing edges of the dragged clip
+        const snapL = findMagneticSnap(nextStart, snapTargets, bypassSnap);
+        const snapR = findMagneticSnap(nextEnd, snapTargets, bypassSnap);
+        const distL = Math.abs(snapL.value - nextStart);
+        const distR = Math.abs(snapR.value - nextEnd);
+
+        let snappedAbs: number | null = null;
+        if (snapL.snappedAbs !== null && (snapR.snappedAbs === null || distL <= distR)) {
+          const candStart = clamp(snapL.value, minAllowedStart, maxAllowedStart);
+          if (Math.abs(candStart - snapL.value) < 0.005) {
+            nextStart = candStart;
+            nextEnd = clamp(nextStart + span, minSpan, clipDur);
+            snappedAbs = snapL.snappedAbs;
+          }
+        } else if (snapR.snappedAbs !== null) {
+          const candStart = clamp(snapR.value - span, minAllowedStart, maxAllowedStart);
+          if (Math.abs(candStart + span - snapR.value) < 0.005) {
+            nextStart = candStart;
+            nextEnd = clamp(nextStart + span, minSpan, clipDur);
+            snappedAbs = snapR.snappedAbs;
+          }
+        }
+        setSnapGuideSec(snappedAbs);
+
+        const nextStartFixed = Number(nextStart.toFixed(2));
+        const nextEndFixed = Number(nextEnd.toFixed(2));
+        latestRange = { startSec: nextStartFixed, endSec: nextEndFixed };
+
+        // #16.3: Hold cross-lane / new-lane target in hover state during drag so laneRowRefs never shift mid-drag!
+        if (layer.type !== 'video') {
+          if (candidateLane !== null && candidateLane !== origLane) {
+            if (candidateLane === newLaneIdx || laneFitsRange(candidateLane, nextStartFixed, nextEndFixed)) {
+              pendingTargetLane = candidateLane;
+              setHoverLaneIdx(candidateLane);
+            } else {
+              pendingTargetLane = null;
+              setHoverLaneIdx(null);
+            }
+          } else {
+            pendingTargetLane = null;
+            setHoverLaneIdx(null);
+          }
+        }
+
+        // Only update horizontal start/end live during drag (commit trackIndex cleanly on drop!)
+        updateLayer(activeLayerId, { startSec: nextStartFixed, endSec: nextEndFixed }, false);
       } else if (mode === 'left') {
-        const nextStart = clamp(origStart + deltaClipSec, 0, Math.max(0, origEnd - minSpan));
-        updateLayer(layer.id, { startSec: Number(nextStart.toFixed(2)) }, false);
+        // #16.2: Clamp left trim edge against left neighbor's endSec on the same lane
+        const minStart = layer.type === 'video' ? 0 : leftNeighborEnd;
+        const maxStart = Math.max(minStart, origEnd - minSpan);
+        const rawStart = clamp(origStart + deltaClipSec, minStart, maxStart);
+        const snapped = findMagneticSnap(rawStart, snapTargets, bypassSnap);
+        const nextStart = clamp(snapped.value, minStart, maxStart);
+        setSnapGuideSec(Math.abs(nextStart - snapped.value) < 0.005 ? snapped.snappedAbs : null);
+        updateLayer(activeLayerId, { startSec: Number(nextStart.toFixed(2)) }, false);
       } else if (mode === 'right') {
-        const nextEnd = clamp(origEnd + deltaClipSec, Math.min(clipDur, origStart + minSpan), clipDur);
-        updateLayer(layer.id, { endSec: Number(nextEnd.toFixed(2)) }, false);
+        // #16.2: Clamp right trim edge against right neighbor's startSec on the same lane
+        const maxEnd = layer.type === 'video' ? clipDur : Math.min(clipDur, rightNeighborStart);
+        const minEnd = Math.min(maxEnd, origStart + minSpan);
+        const rawEnd = clamp(origEnd + deltaClipSec, minEnd, maxEnd);
+        const snapped = findMagneticSnap(rawEnd, snapTargets, bypassSnap);
+        const nextEnd = clamp(snapped.value, minEnd, maxEnd);
+        setSnapGuideSec(Math.abs(nextEnd - snapped.value) < 0.005 ? snapped.snappedAbs : null);
+        updateLayer(activeLayerId, { endSec: Number(nextEnd.toFixed(2)) }, false);
       }
     };
 
@@ -908,11 +1338,25 @@ export function TimelineDock() {
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
       if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+      setSnapGuideSec(null);
+      setDraggingClipId(null);
+      setHoverLaneIdx(null);
     };
 
     const onUp = () => {
       cleanup();
-      if (changed) commitSnapshot(snap);
+      if (mode === 'move' && layer.type !== 'video') {
+        // Commit target lane cleanly on drop (and auto-place Alt+Drag on a free lane if overlapping!)
+        let finalLane = pendingTargetLane ?? origLane;
+        if (!laneFitsRange(finalLane, latestRange.startSec, latestRange.endSec)) {
+          finalLane = findFreeLaneForRange(latestRange.startSec, latestRange.endSec, finalLane);
+        }
+        if (finalLane !== origLane || isAltDuplicate) {
+          updateLayer(activeLayerId, { trackIndex: finalLane }, false);
+          changed = true;
+        }
+      }
+      if (changed && snap) commitSnapshot(snap);
     };
 
     activeDragCleanupRef.current = cleanup;
@@ -921,7 +1365,19 @@ export function TimelineDock() {
     window.addEventListener('pointercancel', onUp);
   };
 
-  // Ctrl+Wheel zooms timeline; plain Wheel scrolls horizontally when zoomed
+  // Context menu trigger on any timeline clip
+  const openClipContextMenu = (e: ReactMouseEvent<HTMLElement>, layer: Layer) => {
+    e.preventDefault();
+    e.stopPropagation();
+    selectLayer(layer.id);
+    const menuW = 212;
+    const menuH = 290;
+    const x = Math.min(e.clientX, window.innerWidth - menuW - 8);
+    const y = Math.min(e.clientY, window.innerHeight - menuH - 8);
+    setCtxMenu({ x: Math.max(8, x), y: Math.max(8, y), layerId: layer.id });
+  };
+
+  // Ctrl+Wheel zooms timeline
   const handleWheel = (e: ReactWheelEvent<HTMLDivElement>) => {
     if (e.ctrlKey) {
       e.preventDefault();
@@ -934,7 +1390,8 @@ export function TimelineDock() {
     }
   };
 
-  const setShuttle = (rate: number) => {
+  const setShuttle = (e: ReactMouseEvent<HTMLButtonElement>, rate: number) => {
+    blurButton(e);
     if (rate === 0) {
       setTimeline({ isPlaying: false, shuttleRate: 1 }, false);
     } else {
@@ -946,11 +1403,22 @@ export function TimelineDock() {
   const inPx = secToPx(inSec);
   const outPx = secToPx(outSec);
 
-  const desiredExpandedHeight = Math.min(310, 178 + Math.max(1, overlayLayers.length) * 29 + 14);
-  const maxResponsiveHeight = Math.max(178, Math.floor(windowHeight * 0.34));
-  const dockHeight = timeline.showLayerTracks
-    ? Math.min(desiredExpandedHeight, maxResponsiveHeight)
-    : 178;
+  // #23: Only count overlay lane rows when timeline.showLayerTracks is actually open!
+  const visibleLaneCount =
+    (isMultiVideo ? videoLayers.length : 0) +
+    (timeline.showLayerTracks ? Math.max(1, overlayLanes.length) + (draggingClipId ? 1 : 0) : 0);
+  const desiredExpandedHeight = Math.min(340, 178 + visibleLaneCount * LANE_ROW_H + 14);
+  const maxResponsiveHeight = Math.max(178, Math.floor(windowHeight * 0.36));
+  const dockHeight =
+    timeline.showLayerTracks || isMultiVideo
+      ? Math.min(desiredExpandedHeight, maxResponsiveHeight)
+      : 178;
+
+  const ctxLayer = ctxMenu ? layers.find((l) => l.id === ctxMenu.layerId) ?? null : null;
+  const ctxCanSplit =
+    ctxLayer !== null &&
+    relPlayheadSec > ctxLayer.startSec + 0.05 &&
+    relPlayheadSec < ctxLayer.endSec - 0.05;
 
   return (
     <section
@@ -965,18 +1433,34 @@ export function TimelineDock() {
         <div className="sb-tl-group">
           <button
             type="button"
-            className={`sb-tl-btn${timeline.isPlaying ? ' playing' : ''}`}
-            onClick={togglePlayback}
-            title="Play / Pause Loop (Space)"
+            className="sb-tl-icon-btn"
+            onMouseDown={preventButtonFocus}
+            onClick={handleJumpToLoopStart}
+            title="Jump to loop start (Home)"
+            aria-label="Jump to loop start"
+          >
+            <SkipBack size={13} />
+          </button>
+
+          <button
+            type="button"
+            className={`sb-tl-btn play-fixed${timeline.isPlaying ? ' playing' : ''}`}
+            onMouseDown={preventButtonFocus}
+            onClick={handlePreviewToggle}
+            title="Play / Pause Preview (Space)"
           >
             {timeline.isPlaying ? <Pause size={13} /> : <Play size={13} />}
-            <span>{timeline.isPlaying ? 'Pause' : 'Preview Loop'}</span>
+            <span>{timeline.isPlaying ? 'Pause' : 'Preview'}</span>
           </button>
 
           <button
             type="button"
             className="sb-tl-icon-btn"
-            onClick={() => stepFrame(-1)}
+            onMouseDown={preventButtonFocus}
+            onClick={(e) => {
+              blurButton(e);
+              stepFrame(-1);
+            }}
             title="Previous Frame (←)"
             aria-label="Step backward 1 frame"
           >
@@ -986,7 +1470,11 @@ export function TimelineDock() {
           <button
             type="button"
             className="sb-tl-icon-btn"
-            onClick={() => stepFrame(1)}
+            onMouseDown={preventButtonFocus}
+            onClick={(e) => {
+              blurButton(e);
+              stepFrame(1);
+            }}
             title="Next Frame (→)"
             aria-label="Step forward 1 frame"
           >
@@ -1000,8 +1488,9 @@ export function TimelineDock() {
           <button
             type="button"
             className={`sb-tl-shuttle-btn${timeline.isPlaying && timeline.shuttleRate < 0 ? ' on' : ''}`}
-            onClick={() =>
-              setShuttle(timeline.isPlaying && timeline.shuttleRate === -1 ? -2 : -1)
+            onMouseDown={preventButtonFocus}
+            onClick={(e) =>
+              setShuttle(e, timeline.isPlaying && timeline.shuttleRate === -1 ? -2 : -1)
             }
             title="Reverse Shuttle (J)"
           >
@@ -1010,7 +1499,8 @@ export function TimelineDock() {
           <button
             type="button"
             className={`sb-tl-shuttle-btn${!timeline.isPlaying ? ' on' : ''}`}
-            onClick={() => setShuttle(0)}
+            onMouseDown={preventButtonFocus}
+            onClick={(e) => setShuttle(e, 0)}
             title="Stop / Pause (K)"
           >
             K
@@ -1018,8 +1508,9 @@ export function TimelineDock() {
           <button
             type="button"
             className={`sb-tl-shuttle-btn${timeline.isPlaying && timeline.shuttleRate > 0 ? ' on' : ''}`}
-            onClick={() =>
-              setShuttle(timeline.isPlaying && timeline.shuttleRate === 1 ? 2 : 1)
+            onMouseDown={preventButtonFocus}
+            onClick={(e) =>
+              setShuttle(e, timeline.isPlaying && timeline.shuttleRate === 1 ? 2 : 1)
             }
             title="Forward Shuttle (L)"
           >
@@ -1035,11 +1526,13 @@ export function TimelineDock() {
 
         <div className="sb-tl-divider" />
 
-        {/* Tactile Start Frame & Video Speed Steppers */}
+        {/* Tactile Start Frame, End Frame & Video Speed Steppers */}
         <div className="sb-tl-group">
           <div className="sb-tl-field" title="Sticker start frame in source video">
-            <span className="sb-tl-field-lbl">Start Frame:</span>
-            <div style={{ width: 76 }}>
+            <span className="sb-tl-field-lbl">
+              Start<span className="sb-tl-field-lbl-long"> Frm</span>:
+            </span>
+            <div className="sb-tl-stepper">
               <StudioStepper
                 compact
                 ariaLabel="Start Frame"
@@ -1047,15 +1540,37 @@ export function TimelineDock() {
                 min={0}
                 max={maxStartFrame}
                 step={1}
-                disabled={!hasVideo}
+                disabled={!hasVideo || isMultiVideo}
                 onChange={(frame) => setInSec(frame / fps, true)}
+              />
+            </div>
+          </div>
+
+          <div className="sb-tl-field" title="Sticker end frame (adjusts duration)">
+            <span className="sb-tl-field-lbl">
+              End<span className="sb-tl-field-lbl-long"> Frm</span>:
+            </span>
+            <div className="sb-tl-stepper">
+              <StudioStepper
+                compact
+                ariaLabel="End Frame"
+                value={endFrame}
+                min={Math.min(minEndFrame, maxEndFrame)}
+                max={Math.max(minEndFrame, maxEndFrame)}
+                step={1}
+                disabled={!hasVideo || isMultiVideo}
+                onChange={(frame) => {
+                  const targetOutSec = clamp(frame / fps, inSec + 0.5 * timeline.speed, totalSec);
+                  const nextDur = clamp((targetOutSec - inSec) / timeline.speed, 0.5, maxStickerDur);
+                  setDurationSec(nextDur, true);
+                }}
               />
             </div>
           </div>
 
           <div className="sb-tl-field" title="Video playback speed multiplier (0.25x–8.0x)">
             <span className="sb-tl-field-lbl">Speed:</span>
-            <div style={{ width: 82 }}>
+            <div className="sb-tl-stepper speed">
               <StudioStepper
                 compact
                 ariaLabel="Video Speed"
@@ -1065,7 +1580,7 @@ export function TimelineDock() {
                 step={0.05}
                 decimals={2}
                 suffix="x"
-                disabled={!hasVideo}
+                disabled={!hasVideo || isMultiVideo}
                 onChange={(speed) => setTimeline({ speed }, true)}
               />
             </div>
@@ -1077,12 +1592,16 @@ export function TimelineDock() {
         {/* Layer Timing Tracks Expand Toggle */}
         <button
           type="button"
-          className={`sb-tl-btn${timeline.showLayerTracks ? ' active' : ''}`}
-          onClick={() => setTimeline({ showLayerTracks: !timeline.showLayerTracks }, false)}
-          title="Show/Hide per-layer entrance & exit timing bars"
+          className={`sb-tl-btn layers-toggle${timeline.showLayerTracks ? ' active' : ''}`}
+          onMouseDown={preventButtonFocus}
+          onClick={(e) => {
+            blurButton(e);
+            setTimeline({ showLayerTracks: !timeline.showLayerTracks }, false);
+          }}
+          title="Show/Hide shared Premiere overlay timing lanes"
         >
           <Layers size={13} />
-          <span>Layer Timing</span>
+          <span className="sb-tl-layers-lbl">Tracks</span>
           {overlayLayers.length > 0 && (
             <span className="sb-tl-badge">{overlayLayers.length}</span>
           )}
@@ -1095,9 +1614,11 @@ export function TimelineDock() {
             className="sb-tl-icon-btn"
             aria-label="Zoom out timeline"
             disabled={timeline.zoom <= 1}
-            onClick={() =>
-              setTimeline({ zoom: clamp(Number((timeline.zoom - 0.5).toFixed(2)), 1, 10) }, false)
-            }
+            onMouseDown={preventButtonFocus}
+            onClick={(e) => {
+              blurButton(e);
+              setTimeline({ zoom: clamp(Number((timeline.zoom - 0.5).toFixed(2)), 1, 10) }, false);
+            }}
           >
             <ZoomOut size={12} />
           </button>
@@ -1116,9 +1637,11 @@ export function TimelineDock() {
             className="sb-tl-icon-btn"
             aria-label="Zoom in timeline"
             disabled={timeline.zoom >= 10}
-            onClick={() =>
-              setTimeline({ zoom: clamp(Number((timeline.zoom + 0.5).toFixed(2)), 1, 10) }, false)
-            }
+            onMouseDown={preventButtonFocus}
+            onClick={(e) => {
+              blurButton(e);
+              setTimeline({ zoom: clamp(Number((timeline.zoom + 0.5).toFixed(2)), 1, 10) }, false);
+            }}
           >
             <ZoomIn size={12} />
           </button>
@@ -1128,7 +1651,11 @@ export function TimelineDock() {
               className="sb-tl-icon-btn"
               title="Reset Timeline Zoom"
               aria-label="Reset timeline zoom"
-              onClick={() => setTimeline({ zoom: 1 }, false)}
+              onMouseDown={preventButtonFocus}
+              onClick={(e) => {
+                blurButton(e);
+                setTimeline({ zoom: 1 }, false);
+              }}
             >
               <RotateCcw size={11} />
             </button>
@@ -1149,57 +1676,75 @@ export function TimelineDock() {
             <div style={{ display: 'flex', alignItems: 'center', gap: 5, fontSize: 11, fontWeight: 800 }}>
               <Film size={12} />
               <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                {hasVideo ? activeVideoAsset!.fileName : 'Canvas Clip'}
+                {isMultiVideo
+                  ? `Video (${videoLayers.length} clips)`
+                  : hasVideo
+                    ? activeVideoAsset!.fileName
+                    : 'Canvas Clip'}
               </span>
             </div>
             <div
               className="mono"
               style={{ fontSize: 10, color: 'var(--ink-muted, #635F56)', fontWeight: 600 }}
             >
-              {hasVideo
-                ? `In ${inSec.toFixed(2)}s · ${timeline.durationSec.toFixed(2)}s`
-                : `0.00s – ${timeline.durationSec.toFixed(2)}s`}
+              {isMultiVideo
+                ? `0.00s – ${timeline.durationSec.toFixed(2)}s`
+                : hasVideo
+                  ? `In ${inSec.toFixed(2)}s · ${timeline.durationSec.toFixed(2)}s`
+                  : `0.00s – ${timeline.durationSec.toFixed(2)}s`}
             </div>
           </div>
 
-          {timeline.showLayerTracks &&
-            (overlayLayers.length > 0 ? (
-              overlayLayers.map((layer) => (
+          {/* Multi-Video Individual Clip Lanes */}
+          {isMultiVideo &&
+            videoLayers
+              .slice()
+              .reverse()
+              .map((vl, idx) => (
                 <div
-                  key={layer.id}
-                  className={`sb-tl-label-row${layer.id === selectedLayerId ? ' selected' : ''}`}
-                  onClick={() => selectLayer(layer.id)}
-                  title={`${layer.name} (${layer.startSec.toFixed(2)}s – ${layer.endSec.toFixed(2)}s)`}
+                  key={`vlbl-${vl.id}`}
+                  className={`sb-tl-label-row${vl.id === selectedLayerId ? ' selected-lane' : ''}`}
+                  style={{ cursor: 'pointer' }}
+                  onClick={() => selectLayer(vl.id)}
+                  title={`${vl.name} (${vl.startSec.toFixed(2)}s–${vl.endSec.toFixed(2)}s)`}
                 >
-                  <span
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: 2,
-                      flexShrink: 0,
-                      background:
-                        layer.type === 'text'
-                          ? '#D97706'
-                          : layer.type === 'shape'
-                            ? '#D32F2F'
-                            : layer.type === 'freehand'
-                              ? '#1976D2'
-                              : '#2E7D32',
-                    }}
-                  />
-                  <span
-                    style={{
-                      overflow: 'hidden',
-                      textOverflow: 'ellipsis',
-                      whiteSpace: 'nowrap',
-                      flex: 1,
-                      opacity: layer.visible ? 1 : 0.45,
-                    }}
-                  >
-                    <bdi>{layer.name}</bdi>
+                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                    V{videoLayers.length - idx} · <bdi>{vl.name}</bdi>
                   </span>
                 </div>
-              ))
+              ))}
+
+          {/* Shared Overlay Lanes */}
+          {timeline.showLayerTracks &&
+            (overlayLanes.length > 0 ? (
+              <>
+                {overlayLanes.map(({ laneIdx, clips }, visualIdx) => {
+                  const hasSelected = clips.some((c) => c.id === selectedLayerId);
+                  return (
+                    <div
+                      key={`lane-lbl-${laneIdx}`}
+                      className={`sb-tl-label-row${hasSelected ? ' selected-lane' : ''}${
+                        hoverLaneIdx === laneIdx ? ' drop-lane' : ''
+                      }`}
+                      title={`Track ${overlayLanes.length - visualIdx} (${clips.length} clip${clips.length > 1 ? 's' : ''})`}
+                    >
+                      <span>Track {overlayLanes.length - visualIdx}</span>
+                      <span className="mono" style={{ fontSize: 9.5 }}>
+                        {clips.length}
+                      </span>
+                    </div>
+                  );
+                })}
+                {draggingClipId && (
+                  <div
+                    className={`sb-tl-label-row new-lane${
+                      hoverLaneIdx === newLaneIdx ? ' drop-lane' : ''
+                    }`}
+                  >
+                    + New Track
+                  </div>
+                )}
+              </>
             ) : (
               <div
                 style={{
@@ -1209,7 +1754,7 @@ export function TimelineDock() {
                   fontStyle: 'italic',
                 }}
               >
-                No overlay layers
+                No overlay tracks
               </div>
             ))}
         </div>
@@ -1252,7 +1797,7 @@ export function TimelineDock() {
 
             {/* Filmstrip + Draggable In/Out Clip Trim Track */}
             <div className="sb-tl-video-track" onPointerDown={startScrub}>
-              {hasVideo && filmstripCells ? (
+              {hasVideo && !isMultiVideo && filmstripCells ? (
                 <div className="sb-tl-filmstrip">
                   {filmstripCells.map((cell) => (
                     <div key={cell.key} className="sb-tl-film-cell" style={cell.style} />
@@ -1271,24 +1816,23 @@ export function TimelineDock() {
                       border: '1px solid var(--border-soft, #DCD6C8)',
                     }}
                   >
-                    {hasVideo
-                      ? activeVideoAsset?.proxyStatus === 'building'
-                        ? `Building filmstrip & scrub proxy (${Math.round(activeVideoAsset.proxyProgressPct)}%)…`
-                        : 'Video track ready — drag trim handles or scrub'
-                      : `Transparent Canvas Timeline (0.00s – ${timeline.durationSec.toFixed(2)}s)`}
+                    {isMultiVideo
+                      ? `Multi-Video Timeline (${videoLayers.length} clips · 0.00s – ${timeline.durationSec.toFixed(2)}s)`
+                      : hasVideo
+                        ? activeVideoAsset?.proxyStatus === 'building'
+                          ? `Building filmstrip & scrub proxy (${Math.round(activeVideoAsset.proxyProgressPct)}%)…`
+                          : 'Video track ready — drag trim handles or scrub'
+                        : `Transparent Canvas Timeline (0.00s – ${timeline.durationSec.toFixed(2)}s)`}
                   </span>
                 </div>
               )}
 
-              {/* Shaded outside regions + Draggable In/Out Trim Window */}
-              {hasVideo && (
+              {/* Shaded outside regions + Draggable In/Out Trim Window (single-video mode) */}
+              {hasVideo && !isMultiVideo && (
                 <>
                   {inPx > 0 && <div className="sb-tl-dim" style={{ left: 0, width: `${inPx}px` }} />}
                   {outPx < trackWidth && (
-                    <div
-                      className="sb-tl-dim"
-                      style={{ left: `${outPx}px`, right: 0 }}
-                    />
+                    <div className="sb-tl-dim" style={{ left: `${outPx}px`, right: 0 }} />
                   )}
                   <div
                     className="sb-tl-trim"
@@ -1325,55 +1869,119 @@ export function TimelineDock() {
               )}
             </div>
 
-            {/* Expandable Per-Layer Timing Tracks */}
-            {timeline.showLayerTracks &&
-              (overlayLayers.length > 0 ? (
-                overlayLayers.map((layer) => {
-                  const speed = hasVideo ? timeline.speed : 1;
-                  const barStartSec = hasVideo ? inSec + layer.startSec * speed : layer.startSec;
-                  const barEndSec = hasVideo ? inSec + layer.endSec * speed : layer.endSec;
-                  const leftPx = secToPx(barStartSec);
-                  const rightPx = secToPx(barEndSec);
-                  const widthPx = Math.max(18, rightPx - leftPx);
-
+            {/* Multi-Video Clip Bars */}
+            {isMultiVideo &&
+              videoLayers
+                .slice()
+                .reverse()
+                .map((vl) => {
+                  const leftPx = secToPx(vl.startSec);
+                  const rightPx = secToPx(vl.endSec);
+                  const widthPx = Math.max(20, rightPx - leftPx);
                   return (
                     <div
-                      key={layer.id}
+                      key={`vbar-${vl.id}`}
                       className="sb-tl-layer-track"
                       onPointerDown={startScrub}
                     >
                       <div
-                        className={`sb-tl-layer-bar type-${layer.type}${
-                          layer.id === selectedLayerId ? ' selected' : ''
-                        }${!layer.visible ? ' hidden-layer' : ''}`}
+                        className={`sb-tl-layer-bar type-video${
+                          vl.id === selectedLayerId ? ' selected' : ''
+                        }${!vl.visible ? ' hidden-layer' : ''}`}
                         style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
-                        onPointerDown={(e) => startLayerBarDrag(e, layer, 'move')}
-                        title={`${layer.name}: ${layer.startSec.toFixed(2)}s – ${layer.endSec.toFixed(2)}s (drag bar or edges)`}
+                        onPointerDown={(e) => startLayerBarDrag(e, vl, 'move')}
+                        onContextMenu={(e) => openClipContextMenu(e, vl)}
+                        title={`${vl.name}: ${vl.startSec.toFixed(2)}s – ${vl.endSec.toFixed(2)}s (drag to reposition, right-click for actions)`}
                       >
                         <div
                           className="sb-tl-layer-handle left"
-                          onPointerDown={(e) => startLayerBarDrag(e, layer, 'left')}
-                          title="Drag layer appear time"
+                          onPointerDown={(e) => startLayerBarDrag(e, vl, 'left')}
+                          title="Trim video clip start"
                         />
                         <span
                           dir="ltr"
-                          style={{
-                            overflow: 'hidden',
-                            textOverflow: 'ellipsis',
-                            pointerEvents: 'none',
-                          }}
+                          style={{ overflow: 'hidden', textOverflow: 'ellipsis', pointerEvents: 'none' }}
                         >
-                          <bdi>{layer.name}</bdi> · {layer.startSec.toFixed(1)}–{layer.endSec.toFixed(1)}s
+                          <bdi>{vl.name}</bdi> · {vl.startSec.toFixed(1)}–{vl.endSec.toFixed(1)}s
                         </span>
                         <div
                           className="sb-tl-layer-handle right"
-                          onPointerDown={(e) => startLayerBarDrag(e, layer, 'right')}
-                          title="Drag layer disappear time"
+                          onPointerDown={(e) => startLayerBarDrag(e, vl, 'right')}
+                          title="Trim video clip end"
                         />
                       </div>
                     </div>
                   );
-                })
+                })}
+
+            {/* Expandable Premiere Shared Overlay Lanes */}
+            {timeline.showLayerTracks &&
+              (overlayLanes.length > 0 ? (
+                <>
+                  {overlayLanes.map(({ laneIdx, clips }) => (
+                    <div
+                      key={`lane-${laneIdx}`}
+                      ref={(el) => {
+                        if (el) laneRowRefs.current.set(laneIdx, el);
+                        else laneRowRefs.current.delete(laneIdx);
+                      }}
+                      className={`sb-tl-layer-track${
+                        hoverLaneIdx === laneIdx ? ' drop-target' : ''
+                      }`}
+                      onPointerDown={startScrub}
+                    >
+                      {clips.map((layer) => {
+                        const barStartSec = clipSecToAbsSec(layer.startSec);
+                        const barEndSec = clipSecToAbsSec(layer.endSec);
+                        const leftPx = secToPx(barStartSec);
+                        const rightPx = secToPx(barEndSec);
+                        const widthPx = Math.max(20, rightPx - leftPx);
+
+                        return (
+                          <div
+                            key={layer.id}
+                            className={`sb-tl-layer-bar type-${layer.type}${
+                              layer.id === selectedLayerId ? ' selected' : ''
+                            }${!layer.visible ? ' hidden-layer' : ''}`}
+                            style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
+                            onPointerDown={(e) => startLayerBarDrag(e, layer, 'move', laneIdx)}
+                            onContextMenu={(e) => openClipContextMenu(e, layer)}
+                            title={`${layer.name}: ${layer.startSec.toFixed(2)}s – ${layer.endSec.toFixed(2)}s · Drag to move/cross-lane · Alt+Drag to duplicate · Ctrl bypasses snap · Right-click menu`}
+                          >
+                            <div
+                              className="sb-tl-layer-handle left"
+                              onPointerDown={(e) => startLayerBarDrag(e, layer, 'left', laneIdx)}
+                              title="Drag layer appear time (magnetically snaps; hold Ctrl to disable)"
+                            />
+                            <span
+                              dir="ltr"
+                              style={{
+                                overflow: 'hidden',
+                                textOverflow: 'ellipsis',
+                                pointerEvents: 'none',
+                              }}
+                            >
+                              <bdi>{layer.name}</bdi> · {layer.startSec.toFixed(1)}–{layer.endSec.toFixed(1)}s
+                            </span>
+                            <div
+                              className="sb-tl-layer-handle right"
+                              onPointerDown={(e) => startLayerBarDrag(e, layer, 'right', laneIdx)}
+                              title="Drag layer disappear time (magnetically snaps; hold Ctrl to disable)"
+                            />
+                          </div>
+                        );
+                      })}
+                    </div>
+                  ))}
+                  {draggingClipId && (
+                    <div
+                      ref={newLaneRowRef}
+                      className={`sb-tl-layer-track new-lane-drop${
+                        hoverLaneIdx === newLaneIdx ? ' drop-target' : ''
+                      }`}
+                    />
+                  )}
+                </>
               ) : (
                 <div
                   className="sb-tl-layer-track"
@@ -1385,9 +1993,17 @@ export function TimelineDock() {
                     color: 'var(--ink-subtle, #8C867B)',
                   }}
                 >
-                  Add a Text, Shape, Brush, or Image layer to control its entrance &amp; exit timing here.
+                  Add a Text, Shape, Brush, or Image layer to arrange clips on shared tracks here.
                 </div>
               ))}
+
+            {/* Vertical Magnetic Snap Guide Line */}
+            {snapGuideSec !== null && (
+              <div
+                className="sb-tl-snap-guide"
+                style={{ left: `${secToPx(snapGuideSec)}px` }}
+              />
+            )}
 
             {/* Signature Vermilion Playhead Line + Top Flag */}
             <div className="sb-tl-playhead" style={{ left: `${playheadPx}px` }}>
@@ -1400,6 +2016,163 @@ export function TimelineDock() {
           </div>
         </div>
       </div>
+
+      {/* Right-Click Clip Context Menu */}
+      {ctxMenu && ctxLayer && (
+        <div
+          className="sb-ctx-menu"
+          role="menu"
+          style={{ left: `${ctxMenu.x}px`, top: `${ctxMenu.y}px` }}
+          onPointerDown={(e) => e.stopPropagation()}
+        >
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              copySelectedLayer(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Copy size={12} /> Copy
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+C</span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={!copiedLayer}
+            onClick={() => {
+              pasteLayerSmart();
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <ClipboardPaste size={12} /> Paste Next on Track
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+V</span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              duplicateLayer(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Copy size={12} /> Duplicate
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+D</span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={!ctxCanSplit || ctxLayer.locked}
+            onClick={() => {
+              splitLayerAtPlayhead(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Scissors size={12} /> Split at Playhead
+            </span>
+            <span className="sb-ctx-kbd">Ctrl+B</span>
+          </button>
+
+          <div className="sb-ctx-sep" />
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={ctxLayer.locked || relPlayheadSec >= ctxLayer.endSec - 0.1}
+            onClick={() => {
+              updateLayer(ctxLayer.id, { startSec: Number(relPlayheadSec.toFixed(2)) });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <ChevronRight size={12} /> Trim Start to Playhead
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={ctxLayer.locked || relPlayheadSec <= ctxLayer.startSec + 0.1}
+            onClick={() => {
+              updateLayer(ctxLayer.id, { endSec: Number(relPlayheadSec.toFixed(2)) });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <ChevronLeft size={12} /> Trim End to Playhead
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            disabled={ctxLayer.locked}
+            onClick={() => {
+              updateLayer(ctxLayer.id, { startSec: 0, endSec: timeline.durationSec });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Maximize2 size={12} /> Fit Full Sticker Duration
+            </span>
+          </button>
+
+          <div className="sb-ctx-sep" />
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              updateLayer(ctxLayer.id, { locked: !ctxLayer.locked });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              {ctxLayer.locked ? <Unlock size={12} /> : <Lock size={12} />}
+              {ctxLayer.locked ? 'Unlock' : 'Lock'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item"
+            onClick={() => {
+              updateLayer(ctxLayer.id, { visible: !ctxLayer.visible });
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              {ctxLayer.visible ? <EyeOff size={12} /> : <Eye size={12} />}
+              {ctxLayer.visible ? 'Hide' : 'Show'}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            className="sb-ctx-item danger"
+            disabled={ctxLayer.locked}
+            onClick={() => {
+              deleteLayer(ctxLayer.id);
+              setCtxMenu(null);
+            }}
+          >
+            <span className="sb-ctx-lbl">
+              <Trash2 size={12} /> Delete
+            </span>
+            <span className="sb-ctx-kbd">Del</span>
+          </button>
+        </div>
+      )}
     </section>
   );
 }

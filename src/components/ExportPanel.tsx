@@ -4,13 +4,20 @@ import {
   ChevronRight,
   Eye,
   Film,
+  RotateCcw,
   SlidersHorizontal,
   Sparkles,
   Square,
 } from 'lucide-react';
 import { estimateQualityBudget, formatKiB } from '../lib/format';
 import { useEditor } from '../lib/store';
-import { CANVAS_SIZE, type ScalingAlgo, type VideoLayer } from '../types';
+import { useAnchoredPopover } from '../lib/useAnchoredPopover';
+import {
+  CANVAS_SIZE,
+  DEFAULT_EXPORT_CONFIG,
+  type ScalingAlgo,
+  type VideoLayer,
+} from '../types';
 import { StudioStepper } from './StudioStepper';
 
 interface ExportPanelProps {
@@ -21,25 +28,32 @@ export function ExportPanel({ onOpenFfmpegSettings }: ExportPanelProps) {
   const {
     state,
     system,
-    activeVideoAsset,
+    settings,
     setDurationSec,
     setExportConfig,
     startExport,
     cancelExport,
     setExportPreviewOpen,
+    pushToast,
   } = useEditor();
+
+  const resetPop = useAnchoredPopover({ align: 'end' });
 
   const { exportConfig, timeline, canvasBg, exportActive, exportProgress, lastExport } = state;
 
   const videoLayer = state.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
-  const hasVideo = Boolean(activeVideoAsset && videoLayer);
+  // #23: resolve dimensions & alpha directly from the first visible VideoLayer's asset
+  const visibleVideoAsset = videoLayer
+    ? state.mediaBin.find((a) => a.id === videoLayer.assetId) ?? null
+    : null;
+  const hasVideo = Boolean(visibleVideoAsset && videoLayer);
   const videoHasTransparentEdges = (() => {
-    if (!videoLayer || !activeVideoAsset) return false;
+    if (!videoLayer || !visibleVideoAsset) return false;
     if (videoLayer.maskKind !== 'none') return true;
     if (videoLayer.opacity < 0.999) return true;
     if (Math.abs(((videoLayer.rotationDeg % 360) + 360) % 360) > 0.01) return true;
-    const vw = Math.max(1, activeVideoAsset.width);
-    const vh = Math.max(1, activeVideoAsset.height);
+    const vw = Math.max(1, visibleVideoAsset.width);
+    const vh = Math.max(1, visibleVideoAsset.height);
     const baseScale = Math.max(CANVAS_SIZE / vw, CANVAS_SIZE / vh);
     const sw = vw * baseScale * videoLayer.zoom;
     const sh = vh * baseScale * videoLayer.zoom;
@@ -50,7 +64,7 @@ export function ExportPanel({ onOpenFfmpegSettings }: ExportPanelProps) {
 
   const hasAlpha =
     canvasBg.mode === 'transparent' &&
-    (!hasVideo || videoHasTransparentEdges || Boolean(activeVideoAsset?.hasAlpha));
+    (!hasVideo || videoHasTransparentEdges || Boolean(visibleVideoAsset?.hasAlpha));
 
   const budget = estimateQualityBudget(timeline.durationSec, exportConfig, hasAlpha, hasVideo);
   const maxDuration = exportConfig.longStickerMode ? 60 : 3;
@@ -162,11 +176,9 @@ export function ExportPanel({ onOpenFfmpegSettings }: ExportPanelProps) {
         </label>
 
         {isLongClip && (
-          <div
-            className="badge warn"
-            style={{ width: '100%', justifyContent: 'center', padding: '4px 6px' }}
-          >
-            Long sticker ({timeline.durationSec.toFixed(1)}s) · Duration patched to 420.69ms
+          <div className="export-warn" role="status">
+            Long sticker ({timeline.durationSec.toFixed(1)}s) · Duration patched to 420.69ms for
+            Telegram
           </div>
         )}
 
@@ -180,8 +192,61 @@ export function ExportPanel({ onOpenFfmpegSettings }: ExportPanelProps) {
             <ChevronRight size={13} className="details-chevron" />
           </summary>
           <div className="studio-details-body">
-            <div className="stack-xs">
+            <div className="row-between">
               <span className="section-label">Rate Control Mode</span>
+              <button
+                ref={resetPop.triggerRef}
+                id={resetPop.triggerId}
+                type="button"
+                className="btn btn-icon-xs btn-ghost"
+                disabled={exportActive}
+                style={resetPop.triggerStyle}
+                popoverTarget={resetPop.popoverId}
+                onMouseDown={(e) => e.preventDefault()}
+                title="Reset export overrides to defaults"
+                aria-label="Reset export overrides"
+              >
+                <RotateCcw size={11} />
+              </button>
+              <div
+                ref={resetPop.popoverRef}
+                id={resetPop.popoverId}
+                className={`pop-panel confirm-pop ${resetPop.alignClass}`}
+                style={resetPop.popoverStyle}
+                {...({ popover: 'auto' } as Record<string, string>)}
+              >
+                <div className="confirm-pop-text">Reset export overrides to defaults?</div>
+                <div className="row" style={{ justifyContent: 'flex-end' }}>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-soft"
+                    onClick={() => resetPop.close()}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs btn-ink"
+                    onClick={() => {
+                      setExportConfig({
+                        ...DEFAULT_EXPORT_CONFIG,
+                        longStickerMode: settings.longStickerMode,
+                        targetMaxBytes: settings.targetMaxBytes,
+                        sweetSpotMinBytes: settings.sweetSpotMinBytes,
+                        patchDurationMs: settings.patchDurationMs,
+                        scalingAlgo: settings.scalingAlgo,
+                        cpuUsed: settings.defaultCpuUsed,
+                      });
+                      resetPop.close();
+                      pushToast('Export overrides reset', 'info');
+                    }}
+                  >
+                    Reset
+                  </button>
+                </div>
+              </div>
+            </div>
+            <div className="stack-xs">
               <div className="segmented" role="group" aria-label="Rate control mode">
                 <button
                   type="button"

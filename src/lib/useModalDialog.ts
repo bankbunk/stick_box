@@ -36,6 +36,10 @@ export function useModalDialog(
     let cleanupPointer = () => {};
     if (lightDismiss && !('closedBy' in HTMLDialogElement.prototype)) {
       const outside = (e: PointerEvent) => {
+        // #23: Ignore clicks inside protruding top-layer [popover] panels (e.g. confirmation popovers)
+        if (e.target instanceof Element && e.target.closest('[popover]')) {
+          return false;
+        }
         const r = dlg.getBoundingClientRect();
         return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
       };

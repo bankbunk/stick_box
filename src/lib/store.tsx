@@ -10,11 +10,12 @@ import {
   type ReactNode,
 } from 'react';
 import { bridge, sanitizeAppSettings } from './bridge';
-import { clamp, sanitizeBaseName } from './format';
+import { clamp, getTimelineMaxSec, isMultiVideoLayers, sanitizeBaseName } from './format';
 import {
   CANVAS_SIZE,
   DEFAULT_APP_SETTINGS,
   DEFAULT_EXPORT_CONFIG,
+  DEFAULT_TEXT_STYLE_DEFAULTS,
   type AppSettings,
   type BackdropMode,
   type CacheStats,
@@ -25,6 +26,7 @@ import {
   type ExportOverlaySpec,
   type ExportProgressEvent,
   type ExportStickerRequest,
+  type ExportVideoSpec,
   type FreehandLayer,
   type FreehandPoint,
   type ImageLayer,
@@ -43,6 +45,7 @@ import {
   type SystemProfile,
   type TaskProgressEvent,
   type TextLayer,
+  type TextStyleDefaults,
   type TimelineState,
   type UpdateInfo,
   type VideoLayer,
@@ -66,6 +69,7 @@ export interface EditorSnapshot {
   activeVideoId: string | null;
   canvasBg: CanvasBgState;
   layers: Layer[];
+  longStickerMode: boolean;
   timeline: {
     inSec: number;
     durationSec: number;
@@ -80,6 +84,7 @@ export interface EditorState {
   canvasBg: CanvasBgState;
   layers: Layer[];
   selectedLayerId: string | null;
+  copiedLayer: Layer | null;
 
   // Interactive tool & canvas UI state
   tool: EditorTool;
@@ -126,6 +131,7 @@ function createInitialState(): EditorState {
     },
     layers: [],
     selectedLayerId: null,
+    copiedLayer: null,
     tool: 'select',
     activeShapeKind: 'rounded-rect',
     brushColor: '#D32F2F',
@@ -163,10 +169,67 @@ function takeSnapshot(state: EditorState): EditorSnapshot {
     activeVideoId: state.activeVideoId,
     canvasBg: { ...state.canvasBg },
     layers: structuredClone(state.layers),
+    longStickerMode: state.exportConfig.longStickerMode,
     timeline: {
       inSec: state.timeline.inSec,
       durationSec: state.timeline.durationSec,
       speed: state.timeline.speed,
+    },
+  };
+}
+
+function clampOverlayLayersToDuration(layers: Layer[], nextDur: number): Layer[] {
+  return layers.map((l) => {
+    if (l.type === 'video') return l;
+    const nextEnd = clamp(l.endSec, 0.05, nextDur);
+    const nextStart = clamp(l.startSec, 0, Math.max(0, nextEnd - 0.05));
+    return { ...l, startSec: nextStart, endSec: nextEnd } as Layer;
+  });
+}
+
+function stampVideoClipsForMultiVideo(layers: Layer[], timeline: TimelineState): Layer[] {
+  return layers.map((l) => {
+    if (l.type !== 'video') return l;
+    return {
+      ...l,
+      sourceInSec: l.sourceInSec ?? timeline.inSec,
+      speed: l.speed ?? timeline.speed,
+      trackIndex: l.trackIndex ?? 0,
+    };
+  });
+}
+
+function normalizeSingleRemainingVideo(
+  layers: Layer[],
+  timeline: TimelineState,
+): { layers: Layer[]; timeline: TimelineState } {
+  const videoLayers = layers.filter((l): l is VideoLayer => l.type === 'video');
+  if (videoLayers.length !== 1) return { layers, timeline };
+  const sole = videoLayers[0];
+  const nextIn = sole.sourceInSec ?? timeline.inSec;
+  const nextSpeed = sole.speed ?? timeline.speed;
+  const nextLayers = layers.map((l) =>
+    l.id === sole.id
+      ? {
+          ...sole,
+          startSec: 0,
+          endSec: timeline.durationSec,
+          trackIndex: 0,
+        }
+      : l,
+  );
+  const remappedPlayhead = clamp(
+    nextIn + clamp(timeline.playheadSec, 0, timeline.durationSec) * nextSpeed,
+    0,
+    Math.max(nextIn + timeline.durationSec * nextSpeed, nextIn),
+  );
+  return {
+    layers: nextLayers,
+    timeline: {
+      ...timeline,
+      inSec: nextIn,
+      speed: nextSpeed,
+      playheadSec: remappedPlayhead,
     },
   };
 }
@@ -179,7 +242,11 @@ function pushHistory(state: EditorState, record = true): Pick<EditorState, 'past
   return { past: nextPast, future: [], isDirty: true };
 }
 
-function createVideoLayer(asset: MediaAsset, durationSec: number): VideoLayer {
+function createVideoLayer(
+  asset: MediaAsset,
+  durationSec: number,
+  overrides: Partial<VideoLayer> = {},
+): VideoLayer {
   return {
     id: makeUid('vid'),
     type: 'video',
@@ -190,6 +257,9 @@ function createVideoLayer(asset: MediaAsset, durationSec: number): VideoLayer {
     opacity: 1,
     startSec: 0,
     endSec: durationSec,
+    trackIndex: 0,
+    sourceInSec: undefined,
+    speed: undefined,
     panX: 0,
     panY: 0,
     zoom: 1,
@@ -198,6 +268,52 @@ function createVideoLayer(asset: MediaAsset, durationSec: number): VideoLayer {
     flipV: false,
     maskKind: 'none',
     maskRadiusPx: 48,
+    ...overrides,
+  };
+}
+
+function rangesOverlap(aStart: number, aEnd: number, bStart: number, bEnd: number): boolean {
+  return aStart < bEnd - 0.01 && bStart < aEnd - 0.01;
+}
+
+function getEffectiveTrackIndex(layer: Layer, indexInOverlays: number): number {
+  return typeof layer.trackIndex === 'number' && layer.trackIndex >= 0
+    ? layer.trackIndex
+    : indexInOverlays;
+}
+
+function findFreeOverlayLane(
+  layers: Layer[],
+  startSec: number,
+  endSec: number,
+  preferredLane?: number,
+  ignoreLayerId?: string,
+): number {
+  const overlays = layers.filter((l) => l.type !== 'video' && l.id !== ignoreLayerId);
+  const laneOccupied = (lane: number) =>
+    overlays.some((l, idx) => {
+      const lLane = getEffectiveTrackIndex(l, idx);
+      return lLane === lane && rangesOverlap(startSec, endSec, l.startSec, l.endSec);
+    });
+
+  if (preferredLane !== undefined && preferredLane >= 0 && !laneOccupied(preferredLane)) {
+    return preferredLane;
+  }
+  for (let lane = 0; lane < 32; lane++) {
+    if (!laneOccupied(lane)) return lane;
+  }
+  return overlays.length;
+}
+
+function resolveEffectiveTextDefaults(s: AppSettings): TextStyleDefaults {
+  const d = s.textDefaults;
+  return {
+    ...DEFAULT_TEXT_STYLE_DEFAULTS,
+    fontFamily: d?.fontFamily || s.lastFontFamily || DEFAULT_TEXT_STYLE_DEFAULTS.fontFamily,
+    fontWeight: d?.fontWeight ?? s.lastFontWeight ?? DEFAULT_TEXT_STYLE_DEFAULTS.fontWeight,
+    fontSize: d?.fontSize ?? s.lastFontSize ?? DEFAULT_TEXT_STYLE_DEFAULTS.fontSize,
+    color: d?.color || s.lastTextColor || DEFAULT_TEXT_STYLE_DEFAULTS.color,
+    ...(d ?? {}),
   };
 }
 
@@ -212,6 +328,11 @@ type Action =
   | { type: 'COMMIT_HISTORY_SNAPSHOT'; snapshot: EditorSnapshot }
   | { type: 'DELETE_LAYER'; layerId: string }
   | { type: 'DUPLICATE_LAYER'; layerId: string }
+  | { type: 'INSERT_LAYER_AFTER'; afterLayerId: string | null; layer: Layer; select?: boolean }
+  | { type: 'SPLIT_LAYER'; layerId: string; splitRelSec: number; secondId: string }
+  | { type: 'SET_COPIED_LAYER'; layer: Layer | null }
+  | { type: 'APPEND_VIDEO_CLIP'; assetId: string; layerId: string }
+  | { type: 'ADD_VIDEO_OVERLAY'; assetId: string; layerId: string }
   | { type: 'REORDER_LAYERS'; fromIndex: number; toIndex: number }
   | { type: 'SELECT_LAYER'; layerId: string | null }
   | { type: 'SET_CANVAS_BG'; patch: Partial<CanvasBgState>; recordHistory?: boolean }
@@ -240,23 +361,43 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       if (action.assets.length === 0) return state;
       const existingByPath = new Map(state.mediaBin.map((a) => [a.path.toLowerCase(), a]));
       const merged = [...state.mediaBin];
-      const newlyAdded: MediaAsset[] = [];
+      const importedOrMatched: MediaAsset[] = [];
 
       for (const a of action.assets) {
         const key = a.path.toLowerCase();
         if (existingByPath.has(key)) {
           const existing = existingByPath.get(key)!;
           const idx = merged.findIndex((m) => m.id === existing.id);
-          if (idx >= 0) merged[idx] = { ...existing, ...a, id: existing.id };
+          const mergedAsset: MediaAsset = {
+            ...existing,
+            ...a,
+            id: existing.id,
+            // #20: preserve live filmstrip/proxy/thumb state when re-importing a duplicate path
+            filmstrip: a.filmstrip ?? existing.filmstrip,
+            proxyUrl: a.proxyUrl ?? existing.proxyUrl,
+            thumbUrl: a.thumbUrl ?? existing.thumbUrl,
+            proxyStatus:
+              existing.proxyStatus === 'ready'
+                ? 'ready'
+                : existing.proxyStatus === 'building' && a.proxyStatus === 'none'
+                  ? 'building'
+                  : a.proxyStatus,
+            proxyProgressPct:
+              existing.proxyStatus === 'ready'
+                ? 100
+                : Math.max(existing.proxyProgressPct, a.proxyProgressPct),
+          };
+          if (idx >= 0) merged[idx] = mergedAsset;
+          importedOrMatched.push(mergedAsset);
         } else {
           merged.push(a);
-          newlyAdded.push(a);
+          importedOrMatched.push(a);
         }
       }
 
       // CRITICAL REQUIREMENT:
       // If a video is ALREADY active, dropping/importing more videos or images MUST NOT replace it!
-      // Only auto-activate the first imported video when NO video is currently active.
+      // Only auto-activate the first imported (or re-imported!) video when NO video is currently active.
       let activeVideoId = state.activeVideoId;
       let layers = state.layers;
       let selectedLayerId = state.selectedLayerId;
@@ -268,7 +409,7 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       };
 
       if (!activeVideoId) {
-        const firstVid = newlyAdded.find((a) => a.kind === 'video');
+        const firstVid = importedOrMatched.find((a) => a.kind === 'video');
         if (firstVid) {
           historyPart = pushHistory(state, true);
           activeVideoId = firstVid.id;
@@ -277,7 +418,11 @@ function editorReducer(state: EditorState, action: Action): EditorState {
             ? clamp(Number(firstVid.durationSec.toFixed(3)), 0.5, maxDur)
             : 3.0;
           const vidLayer = createVideoLayer(firstVid, nextDur);
-          layers = [vidLayer, ...layers.filter((l) => l.type !== 'video')];
+          const clampedOverlays = clampOverlayLayersToDuration(
+            layers.filter((l) => l.type !== 'video'),
+            nextDur,
+          );
+          layers = [vidLayer, ...clampedOverlays];
           selectedLayerId = vidLayer.id;
           timeline = {
             ...timeline,
@@ -302,26 +447,52 @@ function editorReducer(state: EditorState, action: Action): EditorState {
     }
 
     case 'REMOVE_ASSET': {
+      const wasMultiVideo = isMultiVideoLayers(state.layers);
       const nextBin = state.mediaBin.filter((a) => a.id !== action.assetId);
       const removedActiveVideo = state.activeVideoId === action.assetId;
-      const nextLayers = state.layers.filter((l) => {
+      const filteredLayers = state.layers.filter((l) => {
         if (l.type === 'video' && l.assetId === action.assetId) return false;
         if (l.type === 'image' && l.assetId === action.assetId) return false;
         return true;
       });
+      const remainingVideo = filteredLayers.find((l): l is VideoLayer => l.type === 'video');
+      const clearedAllVideo = removedActiveVideo && !remainingVideo;
+      const nextActiveVideoId = removedActiveVideo
+        ? remainingVideo
+          ? remainingVideo.assetId
+          : null
+        : state.activeVideoId;
+
+      let nextLayers = filteredLayers;
+      let nextTimeline = clearedAllVideo
+        ? { ...state.timeline, playheadSec: 0, inSec: 0, speed: 1.0, isPlaying: false }
+        : state.timeline;
+
+      if (wasMultiVideo && !isMultiVideoLayers(nextLayers) && remainingVideo) {
+        const norm = normalizeSingleRemainingVideo(nextLayers, nextTimeline);
+        nextLayers = norm.layers;
+        nextTimeline = norm.timeline;
+      }
+
+      const nextCopied =
+        state.copiedLayer &&
+        ((state.copiedLayer.type === 'video' && state.copiedLayer.assetId === action.assetId) ||
+          (state.copiedLayer.type === 'image' && state.copiedLayer.assetId === action.assetId))
+          ? null
+          : state.copiedLayer;
+
       const hist = pushHistory(state, true);
       return {
         ...state,
         ...hist,
         mediaBin: nextBin,
-        activeVideoId: removedActiveVideo ? null : state.activeVideoId,
+        activeVideoId: nextActiveVideoId,
         layers: nextLayers,
+        copiedLayer: nextCopied,
         selectedLayerId: nextLayers.some((l) => l.id === state.selectedLayerId)
           ? state.selectedLayerId
           : null,
-        timeline: removedActiveVideo
-          ? { ...state.timeline, playheadSec: 0, inSec: 0, isPlaying: false }
-          : state.timeline,
+        timeline: nextTimeline,
       };
     }
 
@@ -335,17 +506,17 @@ function editorReducer(state: EditorState, action: Action): EditorState {
         : 3.0;
       const existingVidIdx = state.layers.findIndex((l) => l.type === 'video');
       const newVidLayer = createVideoLayer(asset, nextDur);
-      const nextLayers = [...state.layers];
+      const clampedLayers = clampOverlayLayersToDuration(state.layers, nextDur);
       if (existingVidIdx >= 0) {
-        nextLayers[existingVidIdx] = newVidLayer;
+        clampedLayers[existingVidIdx] = newVidLayer;
       } else {
-        nextLayers.unshift(newVidLayer);
+        clampedLayers.unshift(newVidLayer);
       }
       return {
         ...state,
         ...hist,
         activeVideoId: asset.id,
-        layers: nextLayers,
+        layers: clampedLayers,
         selectedLayerId: newVidLayer.id,
         timeline: {
           ...state.timeline,
@@ -369,16 +540,33 @@ function editorReducer(state: EditorState, action: Action): EditorState {
         selectedLayerId: nextLayers.some((l) => l.id === state.selectedLayerId)
           ? state.selectedLayerId
           : null,
-        timeline: { ...state.timeline, playheadSec: 0, inSec: 0, isPlaying: false },
+        timeline: { ...state.timeline, playheadSec: 0, inSec: 0, speed: 1.0, isPlaying: false },
       };
     }
 
     case 'PATCH_MEDIA_ASSET': {
       return {
         ...state,
-        mediaBin: state.mediaBin.map((a) =>
-          a.id === action.assetId ? { ...a, ...action.patch } : a,
-        ),
+        mediaBin: state.mediaBin.map((a) => {
+          if (a.id !== action.assetId) return a;
+          const patch = { ...action.patch };
+          // #8: Monotonic proxy status & progress (never downgrade 'ready' -> 'building' or regress pct)
+          if (a.proxyStatus === 'ready' && (patch.proxyStatus === 'building' || patch.proxyStatus === 'none')) {
+            delete patch.proxyStatus;
+            delete patch.proxyProgressPct;
+          } else if (
+            a.proxyStatus === 'building' &&
+            patch.proxyStatus === 'building' &&
+            typeof patch.proxyProgressPct === 'number' &&
+            patch.proxyProgressPct < a.proxyProgressPct
+          ) {
+            patch.proxyProgressPct = a.proxyProgressPct;
+          }
+          if (patch.proxyUrl === null && a.proxyUrl) delete patch.proxyUrl;
+          if (patch.filmstrip === null && a.filmstrip) delete patch.filmstrip;
+          if (patch.thumbUrl === null && a.thumbUrl) delete patch.thumbUrl;
+          return { ...a, ...patch };
+        }),
       };
     }
 
@@ -411,18 +599,35 @@ function editorReducer(state: EditorState, action: Action): EditorState {
     case 'DELETE_LAYER': {
       const target = state.layers.find((l) => l.id === action.layerId);
       if (!target) return state;
+      const wasMultiVideo = isMultiVideoLayers(state.layers);
       const hist = pushHistory(state, true);
-      const nextLayers = state.layers.filter((l) => l.id !== action.layerId);
-      const clearedVideo = target.type === 'video';
+      let nextLayers = state.layers.filter((l) => l.id !== action.layerId);
+      const remainingVideo = nextLayers.find((l): l is VideoLayer => l.type === 'video');
+      const clearedAllVideo = target.type === 'video' && !remainingVideo;
+      const nextActiveVideoId =
+        target.type === 'video'
+          ? remainingVideo
+            ? remainingVideo.assetId
+            : null
+          : state.activeVideoId;
+
+      let nextTimeline = clearedAllVideo
+        ? { ...state.timeline, playheadSec: 0, inSec: 0, speed: 1.0, isPlaying: false }
+        : state.timeline;
+
+      if (wasMultiVideo && !isMultiVideoLayers(nextLayers) && remainingVideo) {
+        const norm = normalizeSingleRemainingVideo(nextLayers, nextTimeline);
+        nextLayers = norm.layers;
+        nextTimeline = norm.timeline;
+      }
+
       return {
         ...state,
         ...hist,
-        activeVideoId: clearedVideo ? null : state.activeVideoId,
+        activeVideoId: nextActiveVideoId,
         layers: nextLayers,
         selectedLayerId: state.selectedLayerId === action.layerId ? null : state.selectedLayerId,
-        timeline: clearedVideo
-          ? { ...state.timeline, playheadSec: 0, inSec: 0, isPlaying: false }
-          : state.timeline,
+        timeline: nextTimeline,
       };
     }
 
@@ -430,25 +635,296 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const idx = state.layers.findIndex((l) => l.id === action.layerId);
       if (idx < 0) return state;
       const orig = state.layers[idx];
-      if (orig.type === 'video') return state; // single active video track
+      const wasSingleVideo = orig.type === 'video' && !isMultiVideoLayers(state.layers);
       const hist = pushHistory(state, true);
-      const clone = structuredClone(orig);
+      const baseLayers = wasSingleVideo
+        ? stampVideoClipsForMultiVideo(state.layers, state.timeline)
+        : [...state.layers];
+      const stampedOrig = baseLayers[idx];
+      const clone = structuredClone(stampedOrig);
       clone.id = makeUid(orig.type.slice(0, 3));
       clone.name = `${orig.name} Copy`;
-      if (clone.type === 'freehand') {
+      if (clone.type === 'video') {
+        clone.panX = clamp(clone.panX + 16, -CANVAS_SIZE, CANVAS_SIZE);
+        clone.panY = clamp(clone.panY + 16, -CANVAS_SIZE, CANVAS_SIZE);
+        clone.trackIndex = (stampedOrig.trackIndex ?? 0) + 1;
+      } else if (clone.type === 'freehand') {
         clone.x = clamp(clone.x + 16, -CANVAS_SIZE, CANVAS_SIZE);
         clone.y = clamp(clone.y + 16, -CANVAS_SIZE, CANVAS_SIZE);
+        clone.trackIndex = findFreeOverlayLane(baseLayers, clone.startSec, clone.endSec);
       } else if ('x' in clone && 'y' in clone) {
         clone.x = clamp(clone.x + 16, 16, CANVAS_SIZE - 16);
         clone.y = clamp(clone.y + 16, 16, CANVAS_SIZE - 16);
+        clone.trackIndex = findFreeOverlayLane(baseLayers, clone.startSec, clone.endSec);
       }
-      const nextLayers = [...state.layers];
-      nextLayers.splice(idx + 1, 0, clone);
+      baseLayers.splice(idx + 1, 0, clone);
+
+      const nextTimeline = wasSingleVideo
+        ? {
+            ...state.timeline,
+            playheadSec: clamp(
+              (state.timeline.playheadSec - state.timeline.inSec) /
+                Math.max(0.25, state.timeline.speed),
+              0,
+              state.timeline.durationSec,
+            ),
+            inSec: 0,
+            speed: 1.0,
+            isPlaying: false,
+          }
+        : state.timeline;
+
+      return {
+        ...state,
+        ...hist,
+        layers: baseLayers,
+        selectedLayerId: clone.id,
+        timeline: nextTimeline,
+      };
+    }
+
+    case 'INSERT_LAYER_AFTER': {
+      const hist = pushHistory(state, true);
+      const enteringMultiVideo =
+        action.layer.type === 'video' &&
+        !isMultiVideoLayers(state.layers) &&
+        state.layers.some((l) => l.type === 'video');
+      const nextLayers = enteringMultiVideo
+        ? stampVideoClipsForMultiVideo(state.layers, state.timeline)
+        : [...state.layers];
+      const afterIdx = action.afterLayerId
+        ? nextLayers.findIndex((l) => l.id === action.afterLayerId)
+        : -1;
+      if (afterIdx >= 0) {
+        nextLayers.splice(afterIdx + 1, 0, action.layer);
+      } else {
+        nextLayers.push(action.layer);
+      }
+      const nextTimeline = enteringMultiVideo
+        ? {
+            ...state.timeline,
+            playheadSec: clamp(
+              (state.timeline.playheadSec - state.timeline.inSec) /
+                Math.max(0.25, state.timeline.speed),
+              0,
+              state.timeline.durationSec,
+            ),
+            inSec: 0,
+            speed: 1.0,
+            isPlaying: false,
+          }
+        : state.timeline;
       return {
         ...state,
         ...hist,
         layers: nextLayers,
-        selectedLayerId: clone.id,
+        selectedLayerId: action.select === false ? state.selectedLayerId : action.layer.id,
+        timeline: nextTimeline,
+      };
+    }
+
+    case 'SPLIT_LAYER': {
+      const idx = state.layers.findIndex((l) => l.id === action.layerId);
+      if (idx < 0) return state;
+      const orig = state.layers[idx];
+      const cut = Number(action.splitRelSec.toFixed(3));
+      if (cut <= orig.startSec + 0.05 || cut >= orig.endSec - 0.05) return state;
+      const hist = pushHistory(state, true);
+      const enteringMultiVideo = orig.type === 'video' && !isMultiVideoLayers(state.layers);
+
+      const overlayList = state.layers.filter((l) => l.type !== 'video');
+      const fallbackLane =
+        orig.type === 'video' ? 0 : overlayList.findIndex((l) => l.id === orig.id);
+      const sharedLane = orig.trackIndex ?? Math.max(0, fallbackLane);
+
+      const firstPart: Layer = {
+        ...orig,
+        endSec: cut,
+        trackIndex: sharedLane,
+      } as Layer;
+
+      const secondPart: Layer = structuredClone(orig);
+      secondPart.id = action.secondId;
+      secondPart.startSec = cut;
+      secondPart.endSec = orig.endSec;
+      secondPart.trackIndex = sharedLane;
+      if (secondPart.type === 'video' && orig.type === 'video') {
+        const baseIn = orig.sourceInSec ?? state.timeline.inSec;
+        const spd = orig.speed ?? state.timeline.speed;
+        secondPart.sourceInSec = Number((baseIn + (cut - orig.startSec) * spd).toFixed(3));
+        secondPart.speed = spd;
+        if (firstPart.type === 'video') {
+          firstPart.sourceInSec = baseIn;
+          firstPart.speed = spd;
+        }
+      }
+
+      const nextLayers = enteringMultiVideo
+        ? stampVideoClipsForMultiVideo(state.layers, state.timeline)
+        : [...state.layers];
+      nextLayers[idx] = firstPart;
+      nextLayers.splice(idx + 1, 0, secondPart);
+
+      const nextTimeline = enteringMultiVideo
+        ? {
+            ...state.timeline,
+            playheadSec: clamp(cut, 0, state.timeline.durationSec),
+            inSec: 0,
+            speed: 1.0,
+            isPlaying: false,
+          }
+        : state.timeline;
+
+      return {
+        ...state,
+        ...hist,
+        layers: nextLayers,
+        selectedLayerId: secondPart.id,
+        timeline: nextTimeline,
+      };
+    }
+
+    case 'SET_COPIED_LAYER':
+      return { ...state, copiedLayer: action.layer };
+
+    case 'APPEND_VIDEO_CLIP': {
+      const asset = state.mediaBin.find((a) => a.id === action.assetId && a.kind === 'video');
+      if (!asset) return state;
+      const hist = pushHistory(state, true);
+      const existingVideos = state.layers.filter((l): l is VideoLayer => l.type === 'video');
+      const clipNaturalDur = clamp(Number((asset.durationSec ?? 3.0).toFixed(3)), 0.5, 60.0);
+
+      if (existingVideos.length === 0) {
+        const maxDur = state.exportConfig.longStickerMode ? 60 : 3;
+        const dur = clamp(clipNaturalDur, 0.5, maxDur);
+        const vidLayer = createVideoLayer(asset, dur, { id: action.layerId });
+        return {
+          ...state,
+          ...hist,
+          activeVideoId: asset.id,
+          layers: [vidLayer, ...clampOverlayLayersToDuration(state.layers, dur)],
+          selectedLayerId: vidLayer.id,
+          timeline: {
+            ...state.timeline,
+            playheadSec: 0,
+            inSec: 0,
+            durationSec: dur,
+            speed: 1.0,
+            isPlaying: false,
+          },
+        };
+      }
+
+      const wasSingleVideo = existingVideos.length === 1;
+      const updatedLayers = stampVideoClipsForMultiVideo(state.layers, state.timeline);
+      let maxEnd = 0;
+      for (const l of updatedLayers) {
+        if (l.type === 'video') maxEnd = Math.max(maxEnd, l.endSec);
+      }
+
+      const startSec = Number(Math.min(59.5, maxEnd).toFixed(3));
+      const endSec = Number(clamp(startSec + clipNaturalDur, startSec + 0.5, 60.0).toFixed(3));
+      const newDuration = Math.max(state.timeline.durationSec, endSec);
+
+      const appended = createVideoLayer(asset, endSec, {
+        id: action.layerId,
+        startSec,
+        endSec,
+        sourceInSec: 0,
+        speed: 1.0,
+        trackIndex: 0,
+      });
+
+      let insertIdx = 0;
+      updatedLayers.forEach((l, i) => {
+        if (l.type === 'video') insertIdx = i + 1;
+      });
+      updatedLayers.splice(insertIdx, 0, appended);
+
+      const nextPlayhead = wasSingleVideo
+        ? clamp(
+            (state.timeline.playheadSec - state.timeline.inSec) /
+              Math.max(0.25, state.timeline.speed),
+            0,
+            newDuration,
+          )
+        : clamp(state.timeline.playheadSec, 0, newDuration);
+
+      return {
+        ...state,
+        ...hist,
+        layers: updatedLayers,
+        selectedLayerId: appended.id,
+        exportConfig:
+          newDuration > 3.0 && !state.exportConfig.longStickerMode
+            ? { ...state.exportConfig, longStickerMode: true }
+            : state.exportConfig,
+        timeline: {
+          ...state.timeline,
+          playheadSec: nextPlayhead,
+          inSec: 0,
+          speed: 1.0,
+          durationSec: newDuration,
+          isPlaying: false,
+        },
+      };
+    }
+
+    case 'ADD_VIDEO_OVERLAY': {
+      const asset = state.mediaBin.find((a) => a.id === action.assetId && a.kind === 'video');
+      if (!asset) return state;
+      const hist = pushHistory(state, true);
+      const dur = state.timeline.durationSec;
+      const endSec = asset.durationSec
+        ? clamp(Number(asset.durationSec.toFixed(3)), 0.5, dur)
+        : dur;
+      const existingVideos = state.layers.filter((l): l is VideoLayer => l.type === 'video');
+      const enteringMultiVideo = existingVideos.length === 1;
+      const baseLayers =
+        existingVideos.length > 0
+          ? stampVideoClipsForMultiVideo(state.layers, state.timeline)
+          : [...state.layers];
+      const nextTrack =
+        existingVideos.length > 0
+          ? Math.max(...existingVideos.map((v) => v.trackIndex ?? 0)) + 1
+          : 0;
+
+      const pipLayer = createVideoLayer(asset, endSec, {
+        id: action.layerId,
+        name: `${asset.fileName.replace(/\.[^.]+$/, '')} (Overlay)`,
+        startSec: 0,
+        endSec,
+        sourceInSec: 0,
+        speed: 1.0,
+        zoom: existingVideos.length > 0 ? 0.55 : 1.0,
+        // #23: default maskKind to 'none' on PiP overlays (outer 512px rounded mask is a visual no-op at 0.55 zoom)
+        maskKind: 'none',
+        maskRadiusPx: 24,
+        trackIndex: nextTrack,
+      });
+
+      const nextTimeline = enteringMultiVideo
+        ? {
+            ...state.timeline,
+            playheadSec: clamp(
+              (state.timeline.playheadSec - state.timeline.inSec) /
+                Math.max(0.25, state.timeline.speed),
+              0,
+              dur,
+            ),
+            inSec: 0,
+            speed: 1.0,
+            isPlaying: false,
+          }
+        : state.timeline;
+
+      return {
+        ...state,
+        ...hist,
+        activeVideoId: state.activeVideoId ?? asset.id,
+        layers: [...baseLayers, pipLayer],
+        selectedLayerId: pipLayer.id,
+        timeline: nextTimeline,
       };
     }
 
@@ -509,12 +985,15 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const merged: TimelineState = { ...state.timeline, ...action.patch };
       const vid = state.mediaBin.find((a) => a.id === state.activeVideoId);
       const vidDur = vid?.durationSec ?? 0;
+      const multiVid = isMultiVideoLayers(state.layers);
       let nextLayers = state.layers;
 
-      if (vidDur > 0 && (action.patch.inSec !== undefined || action.patch.speed !== undefined)) {
+      if (!multiVid && vidDur > 0 && (action.patch.inSec !== undefined || action.patch.speed !== undefined)) {
         const speed = clamp(merged.speed, 0.25, 8.0);
         merged.speed = speed;
-        merged.inSec = clamp(merged.inSec, 0, Math.max(0, vidDur - 0.05));
+        // #20: cap inSec so at least 0.5s * speed (or video end) remains playable
+        const maxIn = Math.max(0, vidDur - 0.5 * speed);
+        merged.inSec = clamp(merged.inSec, 0, maxIn);
         const maxPlayable = Math.max(0.5, (vidDur - merged.inSec) / speed);
         const maxDur = state.exportConfig.longStickerMode ? 60.0 : 3.0;
         const clampedDur = clamp(Number(merged.durationSec.toFixed(3)), 0.5, Math.min(maxDur, maxPlayable));
@@ -539,18 +1018,20 @@ function editorReducer(state: EditorState, action: Action): EditorState {
     }
 
     case 'SET_DURATION_SEC': {
+      const videoLayers = state.layers.filter((l): l is VideoLayer => l.type === 'video');
+      const isMultiVideo = videoLayers.length > 1;
       const vid = state.mediaBin.find((a) => a.id === state.activeVideoId);
       const vidDur = vid?.durationSec ?? 0;
       const maxModeDur = state.exportConfig.longStickerMode ? 60.0 : 3.0;
       const maxPlayable =
-        vidDur > 0
+        !isMultiVideo && vidDur > 0
           ? Math.max(0.5, (vidDur - state.timeline.inSec) / Math.max(0.25, state.timeline.speed))
           : maxModeDur;
       const maxDur = Math.min(maxModeDur, maxPlayable);
       const nextDur = clamp(Number(action.durationSec.toFixed(3)), 0.5, maxDur);
       const prevDur = state.timeline.durationSec;
       const hist = action.recordHistory ? pushHistory(state, true) : null;
-      // Keep full-clip overlay layers synchronized with the new sticker duration
+      // Keep full-clip layers synchronized with the new sticker duration
       const nextLayers = state.layers.map((l) => {
         const wasFullEnd = Math.abs(l.endSec - prevDur) < 0.02 || l.endSec > nextDur;
         const nextEnd = wasFullEnd ? nextDur : clamp(l.endSec, 0.05, nextDur);
@@ -569,8 +1050,25 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const nextCfg: ExportConfig = { ...state.exportConfig, ...action.patch };
       let nextTimeline = state.timeline;
       let nextLayers = state.layers;
-      if (!nextCfg.longStickerMode && state.timeline.durationSec > 3.0) {
-        nextTimeline = { ...state.timeline, durationSec: 3.0 };
+      const willClampDuration = !nextCfg.longStickerMode && state.timeline.durationSec > 3.0;
+      const hist =
+        willClampDuration && action.markDirty !== false
+          ? pushHistory(state, true)
+          : null;
+      if (willClampDuration) {
+        nextTimeline = {
+          ...state.timeline,
+          durationSec: 3.0,
+          playheadSec: clamp(
+            state.timeline.playheadSec,
+            0,
+            getTimelineMaxSec(
+              state.layers,
+              state.mediaBin.find((a) => a.id === state.activeVideoId) ?? null,
+              3.0,
+            ),
+          ),
+        };
         nextLayers = state.layers.map((l) => ({
           ...l,
           startSec: clamp(l.startSec, 0, 2.95),
@@ -579,6 +1077,7 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       }
       return {
         ...state,
+        ...(hist ?? {}),
         exportConfig: nextCfg,
         timeline: nextTimeline,
         layers: nextLayers,
@@ -623,20 +1122,37 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const prev = state.past[state.past.length - 1];
       const nextPast = state.past.slice(0, -1);
       const nextFuture = [takeSnapshot(state), ...state.future.slice(0, MAX_HISTORY - 1)];
+      const restoredBin = prev.mediaBin.map((a) => {
+        const live = state.mediaBin.find((m) => m.id === a.id);
+        return live
+          ? {
+              ...a,
+              proxyStatus: live.proxyStatus,
+              proxyProgressPct: live.proxyProgressPct,
+              proxyUrl: live.proxyUrl ?? a.proxyUrl,
+              filmstrip: live.filmstrip ?? a.filmstrip,
+              thumbUrl: live.thumbUrl ?? a.thumbUrl,
+            }
+          : { ...a };
+      });
+      const restoredVid = restoredBin.find((a) => a.id === prev.activeVideoId) ?? null;
+      const maxSec = getTimelineMaxSec(prev.layers, restoredVid, prev.timeline.durationSec);
       return {
         ...state,
-        mediaBin: prev.mediaBin.map((a) => {
-          const live = state.mediaBin.find((m) => m.id === a.id);
-          return live ? { ...a, proxyStatus: live.proxyStatus, proxyProgressPct: live.proxyProgressPct, proxyUrl: live.proxyUrl ?? a.proxyUrl, filmstrip: live.filmstrip ?? a.filmstrip } : { ...a };
-        }),
+        mediaBin: restoredBin,
         activeVideoId: prev.activeVideoId,
         canvasBg: { ...prev.canvasBg },
         layers: structuredClone(prev.layers),
+        exportConfig: {
+          ...state.exportConfig,
+          longStickerMode: prev.longStickerMode,
+        },
         selectedLayerId: prev.layers.some((l) => l.id === state.selectedLayerId)
           ? state.selectedLayerId
           : null,
         timeline: {
           ...state.timeline,
+          playheadSec: clamp(state.timeline.playheadSec, 0, maxSec),
           inSec: prev.timeline.inSec,
           durationSec: prev.timeline.durationSec,
           speed: prev.timeline.speed,
@@ -652,20 +1168,37 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const next = state.future[0];
       const nextFuture = state.future.slice(1);
       const nextPast = [...state.past.slice(-(MAX_HISTORY - 1)), takeSnapshot(state)];
+      const restoredBin = next.mediaBin.map((a) => {
+        const live = state.mediaBin.find((m) => m.id === a.id);
+        return live
+          ? {
+              ...a,
+              proxyStatus: live.proxyStatus,
+              proxyProgressPct: live.proxyProgressPct,
+              proxyUrl: live.proxyUrl ?? a.proxyUrl,
+              filmstrip: live.filmstrip ?? a.filmstrip,
+              thumbUrl: live.thumbUrl ?? a.thumbUrl,
+            }
+          : { ...a };
+      });
+      const restoredVid = restoredBin.find((a) => a.id === next.activeVideoId) ?? null;
+      const maxSec = getTimelineMaxSec(next.layers, restoredVid, next.timeline.durationSec);
       return {
         ...state,
-        mediaBin: next.mediaBin.map((a) => {
-          const live = state.mediaBin.find((m) => m.id === a.id);
-          return live ? { ...a, proxyStatus: live.proxyStatus, proxyProgressPct: live.proxyProgressPct, proxyUrl: live.proxyUrl ?? a.proxyUrl, filmstrip: live.filmstrip ?? a.filmstrip } : { ...a };
-        }),
+        mediaBin: restoredBin,
         activeVideoId: next.activeVideoId,
         canvasBg: { ...next.canvasBg },
         layers: structuredClone(next.layers),
+        exportConfig: {
+          ...state.exportConfig,
+          longStickerMode: next.longStickerMode,
+        },
         selectedLayerId: next.layers.some((l) => l.id === state.selectedLayerId)
           ? state.selectedLayerId
           : null,
         timeline: {
           ...state.timeline,
+          playheadSec: clamp(state.timeline.playheadSec, 0, maxSec),
           inSec: next.timeline.inSec,
           durationSec: next.timeline.durationSec,
           speed: next.timeline.speed,
@@ -716,21 +1249,33 @@ function editorReducer(state: EditorState, action: Action): EditorState {
     case 'LOAD_PROJECT': {
       const { summary, document, mediaAssets } = action.loaded;
       const assetById = new Map(mediaAssets.map((a) => [a.id, a]));
-      // Re-hydrate live CORS-safe srcUrl on ImageLayers from loaded MediaAssets
-      const hydratedLayers: Layer[] = document.layers.map((l) => {
-        if (l.type === 'image') {
+      // #19: prune dangling VideoLayer/ImageLayer entries whose asset file is missing on disk,
+      // and re-hydrate live CORS-safe srcUrl on ImageLayers from loaded MediaAssets.
+      const hydratedLayers: Layer[] = [];
+      for (const l of document.layers) {
+        if (l.type === 'video') {
+          if (!assetById.has(l.assetId)) continue;
+          hydratedLayers.push(l);
+        } else if (l.type === 'image') {
           const asset = assetById.get(l.assetId);
-          return {
+          if (!asset) continue;
+          hydratedLayers.push({
             ...l,
-            srcUrl: asset?.srcUrl || asset?.thumbUrl || l.srcUrl || '',
-          };
+            srcUrl: asset.srcUrl || asset.thumbUrl || l.srcUrl || '',
+          });
+        } else {
+          hydratedLayers.push(l);
         }
-        return l;
-      });
+      }
+      const firstValidVideo = hydratedLayers.find((l): l is VideoLayer => l.type === 'video');
+      const resolvedActiveVideoId =
+        document.activeVideoId && assetById.has(document.activeVideoId)
+          ? document.activeVideoId
+          : firstValidVideo?.assetId ?? null;
       return {
         ...createInitialState(),
         mediaBin: mediaAssets,
-        activeVideoId: document.activeVideoId,
+        activeVideoId: resolvedActiveVideoId,
         canvasBg: { ...document.canvasBg },
         layers: hydratedLayers,
         selectedLayerId: hydratedLayers.length > 0 ? hydratedLayers[hydratedLayers.length - 1].id : null,
@@ -777,18 +1322,22 @@ export interface EditorContextValue {
   // Settings & system
   saveSettings: (next: AppSettings) => Promise<void>;
   resetSettings: () => Promise<void>;
+  updateTextDefaults: (partial: Partial<TextStyleDefaults>) => void;
+  resetTextDefaults: () => void;
   clearCache: () => Promise<void>;
   refreshBootstrap: () => Promise<void>;
   refreshFonts: (force?: boolean) => Promise<void>;
 
-  // Media bin
+  // Media bin & Multi-Video
   importPaths: (paths: string[]) => Promise<MediaAsset[]>;
   pickAndImportMedia: (kind?: 'all' | 'video' | 'image') => Promise<MediaAsset[]>;
   removeAsset: (assetId: string) => void;
   activateVideoAsset: (assetId: string) => void;
+  appendVideoClip: (assetId: string) => void;
+  addVideoOverlayLayer: (assetId: string) => void;
   clearVideoLayer: () => void;
 
-  // Layers
+  // Layers & NLE Clipboard / Editing
   addTextLayer: (initialText?: string) => TextLayer;
   addShapeLayer: (shape?: ShapeKind, x?: number, y?: number) => ShapeLayer;
   addFreehandLayer: (points: FreehandPoint[]) => FreehandLayer;
@@ -798,6 +1347,10 @@ export interface EditorContextValue {
   commitSnapshot: (snapshot: EditorSnapshot) => void;
   deleteLayer: (layerId: string) => void;
   duplicateLayer: (layerId: string) => void;
+  duplicateLayerAt: (layerId: string, patch?: Partial<Layer>) => Layer | null;
+  splitLayerAtPlayhead: (layerId?: string) => void;
+  copySelectedLayer: (layerId?: string) => void;
+  pasteLayerSmart: () => Layer | null;
   reorderLayers: (fromIndex: number, toIndex: number) => void;
   selectLayer: (layerId: string | null) => void;
 
@@ -861,6 +1414,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const toastSeq = useRef(1);
   const captureRef = useRef<CanvasCaptureHandlers | null>(null);
   const exportBusyRef = useRef(false);
+  const exportJobIdRef = useRef<string | null>(null);
+  const textDefaultsTimerRef = useRef<number | null>(null);
 
   const pushToast = useCallback((text: string, kind: ToastItem['kind'] = 'info') => {
     const id = toastSeq.current++;
@@ -942,6 +1497,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
             proxyProgressPct: ev.pct,
             ...(ev.proxyUrl ? { proxyUrl: ev.proxyUrl } : {}),
             ...(ev.filmstrip ? { filmstrip: ev.filmstrip } : {}),
+            ...(ev.thumbUrl ? { thumbUrl: ev.thumbUrl } : {}),
           },
         });
       })
@@ -950,6 +1506,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     bridge
       .onExportProgress((ev) => {
         if (!mounted) return;
+        if (exportJobIdRef.current !== null && ev.jobId !== exportJobIdRef.current) return;
         dispatch({ type: 'EXPORT_PROGRESS', ev });
       })
       .then((u) => unlisteners.push(u));
@@ -957,9 +1514,10 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     bridge
       .onExportFinished((ev) => {
         if (!mounted) return;
-        const activeJobId = stateRef.current.exportJobId;
+        const activeJobId = exportJobIdRef.current ?? stateRef.current.exportJobId;
         if (activeJobId === null || ev.jobId !== activeJobId) return;
         exportBusyRef.current = false;
+        exportJobIdRef.current = null;
         dispatch({ type: 'EXPORT_FINISHED', ev });
         if (ev.ok) {
           setExportPreviewOpen(true);
@@ -1019,6 +1577,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
             proxyProgressPct: mappedStatus === 'ready' ? 100 : 5,
             ...(ack.proxyUrl ? { proxyUrl: ack.proxyUrl } : {}),
             ...(ack.filmstrip ? { filmstrip: ack.filmstrip } : {}),
+            ...(ack.thumbUrl ? { thumbUrl: ack.thumbUrl } : {}),
           },
         });
       })
@@ -1048,6 +1607,47 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       pushToast(String(e), 'err');
     }
   }, [pushToast]);
+
+  const updateTextDefaults = useCallback((partial: Partial<TextStyleDefaults>) => {
+    const cur = settingsRef.current;
+    const mergedDefaults: TextStyleDefaults = {
+      ...resolveEffectiveTextDefaults(cur),
+      ...partial,
+    };
+    const nextSettings: AppSettings = sanitizeAppSettings({
+      ...cur,
+      lastFontFamily: mergedDefaults.fontFamily,
+      lastFontWeight: mergedDefaults.fontWeight,
+      lastFontSize: mergedDefaults.fontSize,
+      lastTextColor: mergedDefaults.color,
+      textDefaults: mergedDefaults,
+    });
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+
+    if (textDefaultsTimerRef.current !== null) {
+      window.clearTimeout(textDefaultsTimerRef.current);
+    }
+    textDefaultsTimerRef.current = window.setTimeout(() => {
+      textDefaultsTimerRef.current = null;
+      bridge.updateSettings(settingsRef.current).catch(() => {});
+    }, 260);
+  }, []);
+
+  const resetTextDefaults = useCallback(() => {
+    const cur = settingsRef.current;
+    const nextSettings: AppSettings = sanitizeAppSettings({
+      ...cur,
+      lastFontFamily: DEFAULT_TEXT_STYLE_DEFAULTS.fontFamily,
+      lastFontWeight: DEFAULT_TEXT_STYLE_DEFAULTS.fontWeight,
+      lastFontSize: DEFAULT_TEXT_STYLE_DEFAULTS.fontSize,
+      lastTextColor: DEFAULT_TEXT_STYLE_DEFAULTS.color,
+      textDefaults: { ...DEFAULT_TEXT_STYLE_DEFAULTS },
+    });
+    settingsRef.current = nextSettings;
+    setSettings(nextSettings);
+    bridge.updateSettings(nextSettings).catch(() => {});
+  }, []);
 
   const clearCache = useCallback(async () => {
     try {
@@ -1120,13 +1720,37 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     [ensurePlaybackPrepared],
   );
 
+  const appendVideoClip = useCallback(
+    (assetId: string) => {
+      const asset = stateRef.current.mediaBin.find((a) => a.id === assetId && a.kind === 'video');
+      if (!asset) return;
+      dispatch({ type: 'APPEND_VIDEO_CLIP', assetId, layerId: makeUid('vid') });
+      ensurePlaybackPrepared(assetId);
+      pushToast(`Appended "${asset.fileName}" to timeline`, 'ok');
+    },
+    [ensurePlaybackPrepared, pushToast],
+  );
+
+  const addVideoOverlayLayer = useCallback(
+    (assetId: string) => {
+      const asset = stateRef.current.mediaBin.find((a) => a.id === assetId && a.kind === 'video');
+      if (!asset) return;
+      dispatch({ type: 'ADD_VIDEO_OVERLAY', assetId, layerId: makeUid('vid') });
+      ensurePlaybackPrepared(assetId);
+      pushToast(`Added "${asset.fileName}" as video overlay`, 'ok');
+    },
+    [ensurePlaybackPrepared, pushToast],
+  );
+
   const clearVideoLayer = useCallback(() => {
     dispatch({ type: 'CLEAR_VIDEO_LAYER' });
   }, []);
 
   const addTextLayer = useCallback((initialText = 'New Text'): TextLayer => {
-    const s = settingsRef.current;
-    const dur = stateRef.current.timeline.durationSec;
+    const td = resolveEffectiveTextDefaults(settingsRef.current);
+    const st = stateRef.current;
+    const dur = st.timeline.durationSec;
+    const lane = findFreeOverlayLane(st.layers, 0, dur);
     const layer: TextLayer = {
       id: makeUid('txt'),
       type: 'text',
@@ -1136,29 +1760,30 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       opacity: 1,
       startSec: 0,
       endSec: dur,
+      trackIndex: lane,
       text: initialText,
-      dir: 'auto',
-      fontFamily: s.lastFontFamily || 'Segoe UI',
-      fontSize: s.lastFontSize || 56,
-      fontWeight: s.lastFontWeight || 700,
-      italic: false,
-      align: 'center',
-      lineHeight: 1.2,
-      color: s.lastTextColor || '#FFFFFF',
-      strokeEnabled: true,
-      strokeColor: '#2D2D2D',
-      strokeWidth: 5,
-      shadowEnabled: true,
-      shadowColor: 'rgba(0,0,0,0.55)',
-      shadowBlur: 6,
-      shadowX: 2,
-      shadowY: 3,
-      bgEnabled: false,
-      bgColor: '#2D2D2D',
-      bgOpacity: 0.78,
-      bgPaddingX: 16,
-      bgPaddingY: 8,
-      bgRadius: 12,
+      dir: td.direction,
+      fontFamily: td.fontFamily,
+      fontSize: td.fontSize,
+      fontWeight: td.fontWeight,
+      italic: td.italic,
+      align: td.align,
+      lineHeight: td.lineHeight,
+      color: td.color,
+      strokeEnabled: td.strokeEnabled,
+      strokeColor: td.strokeColor,
+      strokeWidth: td.strokeWidth,
+      shadowEnabled: td.shadowEnabled,
+      shadowColor: td.shadowColor,
+      shadowBlur: td.shadowBlur,
+      shadowX: td.shadowOffsetX,
+      shadowY: td.shadowOffsetY,
+      bgEnabled: td.bgEnabled,
+      bgColor: td.bgColor,
+      bgOpacity: td.bgOpacity,
+      bgPaddingX: td.bgPaddingX,
+      bgPaddingY: td.bgPaddingY,
+      bgRadius: td.bgRadius,
       x: CANVAS_SIZE / 2,
       y: CANVAS_SIZE / 2,
       width: 400,
@@ -1170,8 +1795,9 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const addShapeLayer = useCallback((shape?: ShapeKind, x = 256, y = 256): ShapeLayer => {
-    const kind = shape ?? stateRef.current.activeShapeKind;
-    const dur = stateRef.current.timeline.durationSec;
+    const st = stateRef.current;
+    const kind = shape ?? st.activeShapeKind;
+    const dur = st.timeline.durationSec;
     const labelMap: Record<ShapeKind, string> = {
       rect: 'Rectangle',
       'rounded-rect': 'Rounded Box',
@@ -1191,6 +1817,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       opacity: 1,
       startSec: 0,
       endSec: dur,
+      trackIndex: findFreeOverlayLane(st.layers, 0, dur),
       shape: kind,
       x,
       y,
@@ -1214,6 +1841,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const addFreehandLayer = useCallback((points: FreehandPoint[]): FreehandLayer => {
     const st = stateRef.current;
+    const dur = st.timeline.durationSec;
     const layer: FreehandLayer = {
       id: makeUid('pen'),
       type: 'freehand',
@@ -1222,7 +1850,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       locked: false,
       opacity: 1,
       startSec: 0,
-      endSec: st.timeline.durationSec,
+      endSec: dur,
+      trackIndex: findFreeOverlayLane(st.layers, 0, dur),
       points,
       x: 0,
       y: 0,
@@ -1238,7 +1867,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   }, []);
 
   const addImageLayerFromAsset = useCallback((asset: MediaAsset): ImageLayer => {
-    const dur = stateRef.current.timeline.durationSec;
+    const st = stateRef.current;
+    const dur = st.timeline.durationSec;
     const aspect = asset.width > 0 && asset.height > 0 ? asset.width / asset.height : 1;
     const maxDim = 280;
     const w = aspect >= 1 ? maxDim : Math.round(maxDim * aspect);
@@ -1252,6 +1882,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       opacity: 1,
       startSec: 0,
       endSec: dur,
+      trackIndex: findFreeOverlayLane(st.layers, 0, dur),
       assetId: asset.id,
       srcUrl: asset.srcUrl || asset.thumbUrl || '',
       x: CANVAS_SIZE / 2,
@@ -1289,6 +1920,158 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const duplicateLayer = useCallback((layerId: string) => {
     dispatch({ type: 'DUPLICATE_LAYER', layerId });
+  }, []);
+
+  const duplicateLayerAt = useCallback((layerId: string, patch: Partial<Layer> = {}): Layer | null => {
+    const st = stateRef.current;
+    const orig = st.layers.find((l) => l.id === layerId);
+    if (!orig) return null;
+    const clone: Layer = {
+      ...structuredClone(orig),
+      ...patch,
+      id: makeUid(orig.type.slice(0, 3)),
+      name: patch.name ?? orig.name,
+    } as Layer;
+    // #16.1: when duplicating an overlay without explicit trackIndex (e.g. Canvas Alt+Drag),
+    // automatically pick a non-overlapping free lane so clips never hide on top of each other.
+    if (clone.type !== 'video' && patch.trackIndex === undefined) {
+      clone.trackIndex = findFreeOverlayLane(st.layers, clone.startSec, clone.endSec);
+    }
+    dispatch({ type: 'INSERT_LAYER_AFTER', afterLayerId: layerId, layer: clone, select: true });
+    return clone;
+  }, []);
+
+  const splitLayerAtPlayhead = useCallback(
+    (layerId?: string) => {
+      const st = stateRef.current;
+      const targetId = layerId ?? st.selectedLayerId;
+      if (!targetId) return;
+      const target = st.layers.find((l) => l.id === targetId);
+      if (!target) return;
+
+      const hasVideo = Boolean(st.activeVideoId);
+      const multiVid = isMultiVideoLayers(st.layers);
+      const relPlayhead =
+        hasVideo && !multiVid
+          ? (st.timeline.playheadSec - st.timeline.inSec) / Math.max(0.25, st.timeline.speed)
+          : st.timeline.playheadSec;
+
+      if (relPlayhead <= target.startSec + 0.05 || relPlayhead >= target.endSec - 0.05) {
+        pushToast('Move the playhead inside the clip to split it', 'info');
+        return;
+      }
+
+      dispatch({
+        type: 'SPLIT_LAYER',
+        layerId: targetId,
+        splitRelSec: relPlayhead,
+        secondId: makeUid(target.type.slice(0, 3)),
+      });
+    },
+    [pushToast],
+  );
+
+  const copySelectedLayer = useCallback(
+    (layerId?: string) => {
+      const st = stateRef.current;
+      const targetId = layerId ?? st.selectedLayerId;
+      if (!targetId) return;
+      const target = st.layers.find((l) => l.id === targetId);
+      if (!target) return;
+      dispatch({ type: 'SET_COPIED_LAYER', layer: structuredClone(target) });
+      pushToast(`Copied "${target.name}"`, 'info');
+    },
+    [pushToast],
+  );
+
+  const pasteLayerSmart = useCallback((): Layer | null => {
+    const st = stateRef.current;
+    const copied = st.copiedLayer;
+    if (!copied) return null;
+
+    // #20: ensure referenced video/image asset still exists in mediaBin before pasting
+    if (
+      (copied.type === 'video' || copied.type === 'image') &&
+      !st.mediaBin.some((a) => a.id === copied.assetId)
+    ) {
+      pushToast('Cannot paste layer: its media file was removed from Media Bin', 'err');
+      dispatch({ type: 'SET_COPIED_LAYER', layer: null });
+      return null;
+    }
+
+    const dur = st.timeline.durationSec;
+    const clone = structuredClone(copied);
+    clone.id = makeUid(copied.type.slice(0, 3));
+
+    const hasVideo = Boolean(st.activeVideoId);
+    const multiVid = isMultiVideoLayers(st.layers);
+    const relPlayhead = clamp(
+      hasVideo && !multiVid
+        ? (st.timeline.playheadSec - st.timeline.inSec) / Math.max(0.25, st.timeline.speed)
+        : st.timeline.playheadSec,
+      0,
+      dur,
+    );
+
+    if (clone.type === 'video') {
+      const clipLen = Math.max(0.2, copied.endSec - copied.startSec);
+      const startSec = clamp(relPlayhead, 0, Math.max(0, dur - 0.1));
+      const endSec = clamp(startSec + clipLen, startSec + 0.1, dur);
+      clone.startSec = Number(startSec.toFixed(3));
+      clone.endSec = Number(endSec.toFixed(3));
+      clone.panX = clamp(clone.panX + 16, -CANVAS_SIZE, CANVAS_SIZE);
+      clone.panY = clamp(clone.panY + 16, -CANVAS_SIZE, CANVAS_SIZE);
+      clone.trackIndex = (copied.trackIndex ?? 0) + 1;
+      dispatch({ type: 'INSERT_LAYER_AFTER', afterLayerId: st.selectedLayerId, layer: clone, select: true });
+      return clone;
+    }
+
+    const overlayList = st.layers.filter((l) => l.type !== 'video');
+    const origIdx = overlayList.findIndex((l) => l.id === copied.id);
+    const preferredLane = copied.trackIndex ?? (origIdx >= 0 ? origIdx : 0);
+    const clipLen = Math.max(0.2, copied.endSec - copied.startSec);
+    const isFullDur = copied.startSec <= 0.05 && copied.endSec >= dur - 0.05;
+
+    // 1) Try placing immediately adjacent after copied.endSec on the SAME lane with exact style & position
+    const adjStart = Number(copied.endSec.toFixed(3));
+    const adjEnd = Number(Math.min(dur, adjStart + clipLen).toFixed(3));
+    const adjFitsOnSameLane =
+      !isFullDur &&
+      adjEnd - adjStart >= 0.1 &&
+      !overlayList.some((l, idx) => {
+        const lane = getEffectiveTrackIndex(l, idx);
+        return lane === preferredLane && rangesOverlap(adjStart, adjEnd, l.startSec, l.endSec);
+      });
+
+    if (adjFitsOnSameLane) {
+      clone.startSec = adjStart;
+      clone.endSec = adjEnd;
+      clone.trackIndex = preferredLane;
+    } else if (!isFullDur) {
+      // 2) Place at playhead on first free lane (keeping exact style & position)
+      const pStart = Number(clamp(relPlayhead, 0, Math.max(0, dur - 0.1)).toFixed(3));
+      const pEnd = Number(Math.min(dur, pStart + clipLen).toFixed(3));
+      clone.startSec = pStart;
+      clone.endSec = pEnd;
+      clone.trackIndex = findFreeOverlayLane(st.layers, pStart, pEnd, preferredLane);
+    } else {
+      // 3) Full-duration overlay: paste full duration on first free lane with +16px offset
+      clone.startSec = 0;
+      clone.endSec = dur;
+      clone.trackIndex = findFreeOverlayLane(st.layers, 0, dur);
+      if (clone.type === 'freehand') {
+        clone.x = clamp(clone.x + 16, -CANVAS_SIZE, CANVAS_SIZE);
+        clone.y = clamp(clone.y + 16, -CANVAS_SIZE, CANVAS_SIZE);
+      } else if ('x' in clone && 'y' in clone) {
+        clone.x = clamp(clone.x + 16, 16, CANVAS_SIZE - 16);
+        clone.y = clamp(clone.y + 16, 16, CANVAS_SIZE - 16);
+      }
+    }
+
+    // Keep clipboard advancing to the newly pasted clip so repeated Ctrl+V chains clips smoothly
+    dispatch({ type: 'INSERT_LAYER_AFTER', afterLayerId: st.selectedLayerId, layer: clone, select: true });
+    dispatch({ type: 'SET_COPIED_LAYER', layer: structuredClone(clone) });
+    return clone;
   }, []);
 
   const reorderLayers = useCallback((fromIndex: number, toIndex: number) => {
@@ -1336,8 +2119,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const seekPlayhead = useCallback((sec: number) => {
     const st = stateRef.current;
-    const vid = st.mediaBin.find((a) => a.id === st.activeVideoId);
-    const maxSec = vid?.durationSec ?? st.timeline.durationSec;
+    const vid = st.mediaBin.find((a) => a.id === st.activeVideoId) ?? null;
+    const maxSec = getTimelineMaxSec(st.layers, vid, st.timeline.durationSec);
     dispatch({
       type: 'SET_TIMELINE',
       patch: { playheadSec: clamp(sec, 0, Math.max(0, maxSec)) },
@@ -1346,9 +2129,9 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const stepFrame = useCallback((deltaFrames: number) => {
     const st = stateRef.current;
-    const vid = st.mediaBin.find((a) => a.id === st.activeVideoId);
+    const vid = st.mediaBin.find((a) => a.id === st.activeVideoId) ?? null;
     const fps = vid?.fps && vid.fps > 0 ? vid.fps : 30;
-    const maxSec = vid?.durationSec ?? st.timeline.durationSec;
+    const maxSec = getTimelineMaxSec(st.layers, vid, st.timeline.durationSec);
     const next = clamp(st.timeline.playheadSec + deltaFrames / fps, 0, Math.max(0, maxSec));
     dispatch({
       type: 'SET_TIMELINE',
@@ -1389,11 +2172,17 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     const curSettings = settingsRef.current;
     if (st.exportActive || exportBusyRef.current) return;
 
-    const vidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
-    const vidAsset = vidLayer ? st.mediaBin.find((a) => a.id === vidLayer.assetId) : null;
+    const visibleVideos: Array<{ layer: VideoLayer; asset: MediaAsset; zOrder: number }> = [];
+    st.layers.forEach((l, idx) => {
+      if (l.type === 'video' && l.visible) {
+        const asset = st.mediaBin.find((a) => a.id === l.assetId);
+        if (asset) visibleVideos.push({ layer: l, asset, zOrder: idx });
+      }
+    });
+    const primaryVid = visibleVideos[0] ?? null;
     const visibleOverlays = st.layers.filter((l) => l.type !== 'video' && l.visible);
 
-    if (!vidAsset && visibleOverlays.length === 0 && st.canvasBg.mode === 'transparent') {
+    if (visibleVideos.length === 0 && visibleOverlays.length === 0 && st.canvasBg.mode === 'transparent') {
       pushToast('Add a video, text, shape, or image before generating a sticker', 'err');
       return;
     }
@@ -1401,7 +2190,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     exportBusyRef.current = true;
 
     const baseName = sanitizeBaseName(
-      st.activeProjectName || vidAsset?.fileName || 'transparent_sticker',
+      st.activeProjectName || primaryVid?.asset.fileName || 'transparent_sticker',
     );
 
     let explicitOutputPath: string | null = null;
@@ -1414,32 +2203,44 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       explicitOutputPath = picked;
     }
 
+    // #3: Pre-assign jobId and register EXPORT_STARTED BEFORE awaiting bridge.exportSticker
+    // so fast-fail backend `export-finished` events can never race ahead of state registration.
+    const jobId = `exp_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`;
+
     try {
       const overlays: ExportOverlaySpec[] = captureRef.current
         ? await captureRef.current.renderTimedOverlays()
         : [];
 
+      const exportVideos: ExportVideoSpec[] = visibleVideos.map(({ layer, asset, zOrder }) => {
+        const tlStart = clamp(layer.startSec, 0, st.timeline.durationSec);
+        const tlEnd = clamp(layer.endSec, tlStart + 0.05, st.timeline.durationSec);
+        return {
+          path: asset.path,
+          startSec: layer.sourceInSec ?? st.timeline.inSec,
+          durationSec: Number((tlEnd - tlStart).toFixed(3)),
+          timelineStartSec: tlStart,
+          timelineEndSec: tlEnd,
+          zOrder,
+          speed: layer.speed ?? st.timeline.speed,
+          panX: layer.panX,
+          panY: layer.panY,
+          zoom: layer.zoom,
+          rotationDeg: layer.rotationDeg,
+          flipH: layer.flipH,
+          flipV: layer.flipV,
+          opacity: layer.opacity,
+          maskKind: layer.maskKind,
+          maskRadiusPx: layer.maskRadiusPx,
+        };
+      });
+
       const request: ExportStickerRequest = {
+        jobId,
         outputPath: explicitOutputPath,
         suggestedName: baseName,
-        video:
-          vidLayer && vidAsset
-            ? {
-                path: vidAsset.path,
-                startSec: st.timeline.inSec,
-                durationSec: st.timeline.durationSec,
-                speed: st.timeline.speed,
-                panX: vidLayer.panX,
-                panY: vidLayer.panY,
-                zoom: vidLayer.zoom,
-                rotationDeg: vidLayer.rotationDeg,
-                flipH: vidLayer.flipH,
-                flipV: vidLayer.flipV,
-                opacity: vidLayer.opacity,
-                maskKind: vidLayer.maskKind,
-                maskRadiusPx: vidLayer.maskRadiusPx,
-              }
-            : null,
+        video: exportVideos.length === 1 ? exportVideos[0] : null,
+        videos: exportVideos,
         durationSec: st.timeline.durationSec,
         canvasBg: {
           mode: st.canvasBg.mode,
@@ -1461,16 +2262,26 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         },
       };
 
+      exportJobIdRef.current = jobId;
+      dispatch({ type: 'EXPORT_STARTED', jobId });
       const ack = await bridge.exportSticker(request);
-      dispatch({ type: 'EXPORT_STARTED', jobId: ack.jobId });
+      if (ack.jobId && ack.jobId !== jobId) {
+        exportJobIdRef.current = ack.jobId;
+        dispatch({ type: 'EXPORT_STARTED', jobId: ack.jobId });
+      }
     } catch (e) {
       exportBusyRef.current = false;
+      exportJobIdRef.current = null;
+      dispatch({
+        type: 'EXPORT_FINISHED',
+        ev: { jobId, ok: false, error: String(e) },
+      });
       pushToast(`Export failed to start: ${String(e)}`, 'err');
     }
   }, [pushToast]);
 
   const cancelExport = useCallback(async () => {
-    const jobId = stateRef.current.exportJobId;
+    const jobId = exportJobIdRef.current ?? stateRef.current.exportJobId;
     if (!jobId) return;
     try {
       await bridge.cancelExport(jobId);
@@ -1483,11 +2294,12 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const redo = useCallback(() => dispatch({ type: 'REDO' }), []);
 
   const newCanvas = useCallback(() => {
-    const activeJobId = stateRef.current.exportJobId;
+    const activeJobId = exportJobIdRef.current ?? stateRef.current.exportJobId;
     if (activeJobId) {
       void bridge.cancelExport(activeJobId);
     }
     exportBusyRef.current = false;
+    exportJobIdRef.current = null;
     dispatch({ type: 'NEW_CANVAS', defaultSettings: settingsRef.current });
   }, []);
 
@@ -1514,6 +2326,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
         codec: a.codec,
         pixFmt: a.pixFmt,
         hasAlpha: a.hasAlpha,
+        needsProxy: a.needsProxy ?? null,
         sizeBytes: a.sizeBytes,
       }));
 
@@ -1569,17 +2382,30 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const loadSavedProject = useCallback(
     async (id: string) => {
       try {
-        const activeJobId = stateRef.current.exportJobId;
+        const activeJobId = exportJobIdRef.current ?? stateRef.current.exportJobId;
         if (activeJobId) {
           void bridge.cancelExport(activeJobId);
         }
         exportBusyRef.current = false;
+        exportJobIdRef.current = null;
         const loaded = await bridge.loadProject(id);
         dispatch({ type: 'LOAD_PROJECT', loaded });
-        if (loaded.document.activeVideoId) {
-          ensurePlaybackPrepared(loaded.document.activeVideoId);
+        const videoAssetIds = new Set<string>();
+        if (loaded.document.activeVideoId) videoAssetIds.add(loaded.document.activeVideoId);
+        for (const l of loaded.document.layers) {
+          if (l.type === 'video') videoAssetIds.add(l.assetId);
         }
-        pushToast(`Opened "${loaded.summary.name}"`, 'ok');
+        for (const vidId of videoAssetIds) {
+          ensurePlaybackPrepared(vidId);
+        }
+        if (loaded.missingAssets && loaded.missingAssets.length > 0) {
+          pushToast(
+            `Opened "${loaded.summary.name}" (${loaded.missingAssets.length} missing asset file${loaded.missingAssets.length > 1 ? 's' : ''})`,
+            'err',
+          );
+        } else {
+          pushToast(`Opened "${loaded.summary.name}"`, 'ok');
+        }
       } catch (e) {
         pushToast(`Failed to open project: ${String(e)}`, 'err');
       }
@@ -1617,6 +2443,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       pushToast,
       saveSettings,
       resetSettings,
+      updateTextDefaults,
+      resetTextDefaults,
       clearCache,
       refreshBootstrap,
       refreshFonts,
@@ -1624,6 +2452,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       pickAndImportMedia,
       removeAsset,
       activateVideoAsset,
+      appendVideoClip,
+      addVideoOverlayLayer,
       clearVideoLayer,
       addTextLayer,
       addShapeLayer,
@@ -1634,6 +2464,10 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       commitSnapshot,
       deleteLayer,
       duplicateLayer,
+      duplicateLayerAt,
+      splitLayerAtPlayhead,
+      copySelectedLayer,
+      pasteLayerSmart,
       reorderLayers,
       selectLayer,
       setCanvasBg,
@@ -1678,6 +2512,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       pushToast,
       saveSettings,
       resetSettings,
+      updateTextDefaults,
+      resetTextDefaults,
       clearCache,
       refreshBootstrap,
       refreshFonts,
@@ -1685,6 +2521,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       pickAndImportMedia,
       removeAsset,
       activateVideoAsset,
+      appendVideoClip,
+      addVideoOverlayLayer,
       clearVideoLayer,
       addTextLayer,
       addShapeLayer,
@@ -1695,6 +2533,10 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       commitSnapshot,
       deleteLayer,
       duplicateLayer,
+      duplicateLayerAt,
+      splitLayerAtPlayhead,
+      copySelectedLayer,
+      pasteLayerSmart,
       reorderLayers,
       selectLayer,
       setCanvasBg,
