@@ -568,7 +568,8 @@ export function hitTestOverlayLayers(
 
 /**
  * Hit-tests whether a canonical 512x512 point falls inside the visible VideoLayer
- * (respecting rounded/circle mask, pan, zoom, and rotation).
+ * (respecting pan, zoom, rotation, and either 512x512 frame-space mask for zoom >= 1.0
+ * or layer-local PiP mask for zoom < 1.0 — matching drawVideoLayer & vp9_encoder.rs 1:1).
  */
 export function hitTestVideoLayer(
   layer: VideoLayer,
@@ -581,33 +582,41 @@ export function hitTestVideoLayer(
     return false;
   }
 
-  // Respect sticker frame mask
-  if (layer.maskKind === 'circle') {
-    const dx = canvasX - CANVAS_SIZE / 2;
-    const dy = canvasY - CANVAS_SIZE / 2;
-    if (dx * dx + dy * dy > (CANVAS_SIZE / 2) * (CANVAS_SIZE / 2)) {
-      return false;
-    }
-  } else if (layer.maskKind === 'rounded') {
-    const r = clamp(layer.maskRadiusPx, 0, CANVAS_SIZE / 2);
-    if (r > 0) {
-      const rx = canvasX < r ? r - canvasX : canvasX > CANVAS_SIZE - r ? canvasX - (CANVAS_SIZE - r) : 0;
-      const ry = canvasY < r ? r - canvasY : canvasY > CANVAS_SIZE - r ? canvasY - (CANVAS_SIZE - r) : 0;
-      if (rx > 0 && ry > 0 && rx * rx + ry * ry > r * r) {
+  const zoom = Math.max(0.05, layer.zoom || 1);
+  const isLocalPipMask = zoom < 1.0;
+
+  // For zoom >= 1.0, apply sticker frame-space mask at [0..512]
+  if (!isLocalPipMask) {
+    if (layer.maskKind === 'circle') {
+      const dx = canvasX - CANVAS_SIZE / 2;
+      const dy = canvasY - CANVAS_SIZE / 2;
+      if (dx * dx + dy * dy > (CANVAS_SIZE / 2) * (CANVAS_SIZE / 2)) {
         return false;
+      }
+    } else if (layer.maskKind === 'rounded') {
+      const r = clamp(layer.maskRadiusPx, 0, CANVAS_SIZE / 2);
+      if (r > 0) {
+        const rx =
+          canvasX < r ? r - canvasX : canvasX > CANVAS_SIZE - r ? canvasX - (CANVAS_SIZE - r) : 0;
+        const ry =
+          canvasY < r ? r - canvasY : canvasY > CANVAS_SIZE - r ? canvasY - (CANVAS_SIZE - r) : 0;
+        if (rx > 0 && ry > 0 && rx * rx + ry * ry > r * r) {
+          return false;
+        }
       }
     }
   }
 
-  // If dimensions aren't decoded yet, treat the entire masked 512x512 frame as hittable
+  // If dimensions aren't decoded yet, treat the entire frame as hittable
   if (!sourceDims || sourceDims.w <= 0 || sourceDims.h <= 0) {
     return true;
   }
 
   const baseScale = Math.max(CANVAS_SIZE / sourceDims.w, CANVAS_SIZE / sourceDims.h);
-  const zoom = Math.max(0.05, layer.zoom || 1);
   const scaledW = sourceDims.w * baseScale * zoom;
   const scaledH = sourceDims.h * baseScale * zoom;
+  const hw = scaledW / 2;
+  const hh = scaledH / 2;
 
   const cx = CANVAS_SIZE / 2 + layer.panX;
   const cy = CANVAS_SIZE / 2 + layer.panY;
@@ -619,15 +628,48 @@ export function hitTestVideoLayer(
   const lx = dx * cos - dy * sin;
   const ly = dx * sin + dy * cos;
 
-  return Math.abs(lx) <= scaledW / 2 && Math.abs(ly) <= scaledH / 2;
+  if (Math.abs(lx) > hw || Math.abs(ly) > hh) {
+    return false;
+  }
+
+  // For zoom < 1.0 (PiP / inset video), apply mask in layer-local space matching drawVideoLayer 1:1
+  if (isLocalPipMask) {
+    const minDim = Math.min(scaledW, scaledH);
+    if (layer.maskKind === 'circle') {
+      const r = minDim / 2;
+      if (lx * lx + ly * ly > r * r) {
+        return false;
+      }
+    } else if (layer.maskKind === 'rounded') {
+      const r = clamp((layer.maskRadiusPx * minDim) / CANVAS_SIZE, 0, minDim / 2);
+      if (r > 0) {
+        const ax = Math.abs(lx);
+        const ay = Math.abs(ly);
+        const cornerX = hw - r;
+        const cornerY = hh - r;
+        if (ax > cornerX && ay > cornerY) {
+          const cdx = ax - cornerX;
+          const cdy = ay - cornerY;
+          if (cdx * cdx + cdy * cdy > r * r) {
+            return false;
+          }
+        }
+      }
+    }
+  }
+
+  return true;
 }
 
 /**
- * Renders the VideoLayer matching vp9_encoder.rs coordinate math 1:1.
+ * Renders the VideoLayer matching vp9_encoder.rs coordinate & mask math 1:1:
  *   baseScale = max(512 / videoW, 512 / videoH)
  *   scaledW   = videoW * baseScale * zoom
  *   scaledH   = videoH * baseScale * zoom
  *   center    = (256 + panX, 256 + panY)
+ *   - zoom >= 1.0: rounded/circle mask clips the outer 512x512 sticker frame.
+ *   - zoom < 1.0 (PiP): rounded/circle mask clips in layer-local space so it moves,
+ *     zooms, and rotates with the inset video rectangle!
  */
 export function drawVideoLayer(
   ctx: CanvasRenderingContext2D,
@@ -641,18 +683,21 @@ export function drawVideoLayer(
   const zoom = Math.max(0.05, layer.zoom || 1);
   const scaledW = dims.w * baseScale * zoom;
   const scaledH = dims.h * baseScale * zoom;
+  const isLocalPipMask = zoom < 1.0;
 
   ctx.save();
 
-  // Apply crisp antialiased clip mask in 512x512 sticker space
-  if (layer.maskKind === 'circle') {
-    ctx.beginPath();
-    ctx.arc(CANVAS_SIZE / 2, CANVAS_SIZE / 2, CANVAS_SIZE / 2, 0, Math.PI * 2);
-    ctx.closePath();
-    ctx.clip();
-  } else if (layer.maskKind === 'rounded') {
-    drawRoundedRectPath(ctx, 0, 0, CANVAS_SIZE, CANVAS_SIZE, layer.maskRadiusPx);
-    ctx.clip();
+  // Frame-space clip mask for normal full-frame stickers (zoom >= 1.0)
+  if (!isLocalPipMask) {
+    if (layer.maskKind === 'circle') {
+      ctx.beginPath();
+      ctx.arc(CANVAS_SIZE / 2, CANVAS_SIZE / 2, CANVAS_SIZE / 2, 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+    } else if (layer.maskKind === 'rounded') {
+      drawRoundedRectPath(ctx, 0, 0, CANVAS_SIZE, CANVAS_SIZE, layer.maskRadiusPx);
+      ctx.clip();
+    }
   }
 
   ctx.globalAlpha = clamp(layer.opacity, 0, 1);
@@ -662,6 +707,21 @@ export function drawVideoLayer(
   }
   if (layer.flipH || layer.flipV) {
     ctx.scale(layer.flipH ? -1 : 1, layer.flipV ? -1 : 1);
+  }
+
+  // Layer-local PiP clip mask (zoom < 1.0) — moves, pans, and rotates cleanly WITH the inset video!
+  if (isLocalPipMask) {
+    const minDim = Math.min(scaledW, scaledH);
+    if (layer.maskKind === 'circle') {
+      ctx.beginPath();
+      ctx.arc(0, 0, minDim / 2, 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+    } else if (layer.maskKind === 'rounded') {
+      const localRadius = clamp((layer.maskRadiusPx * minDim) / CANVAS_SIZE, 0, minDim / 2);
+      drawRoundedRectPath(ctx, -scaledW / 2, -scaledH / 2, scaledW, scaledH, localRadius);
+      ctx.clip();
+    }
   }
 
   ctx.imageSmoothingEnabled = true;

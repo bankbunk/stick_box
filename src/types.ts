@@ -353,6 +353,7 @@ export interface CanvasBgState {
 
 export interface TimelineState {
   playheadSec: number;
+  seekNonce: number; // incremented on every explicit user seek (⏮, Home, ruler click/drag, 1f step)
   inSec: number;
   durationSec: number;
   speed: number;

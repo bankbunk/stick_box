@@ -10,8 +10,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 use crate::ffmpeg::{
-    extract_single_thumbnail, ffmpeg_command_low_priority, parse_progress_line, probe_media,
-    resolve_ffmpeg, run_guarded_output, FfmpegProgressUpdate,
+    alpha_input_decoder, extract_single_thumbnail, ffmpeg_command_low_priority, parse_progress_line,
+    probe_media, resolve_ffmpeg, run_guarded_output, FfmpegProgressUpdate,
 };
 use crate::models::{
     AppState, CacheStats, FilmstripInfo, MediaKind, MediaProxyProgressEvent, PreparePlaybackAck,
@@ -22,7 +22,8 @@ use crate::win_native::JobGuard;
 pub fn media_cache_key(path: &Path, size_bytes: u64, mtime_ms: u64) -> String {
     let canonical = path.to_string_lossy().to_ascii_lowercase();
     let mut hasher = Sha256::new();
-    hasher.update(format!("{canonical}|{size_bytes}|{mtime_ms}|v1").as_bytes());
+    // v2: invalidates pre-Wave-7 alpha WebM proxies built without `-c:v libvpx-vp9` input decoder
+    hasher.update(format!("{canonical}|{size_bytes}|{mtime_ms}|v2").as_bytes());
     let hex = format!("{:x}", hasher.finalize());
     hex[..16].to_string()
 }
@@ -233,6 +234,7 @@ async fn build_dense_filmstrip(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn build_scrub_proxy(
     app: &AppHandle,
     ffmpeg: &Path,
@@ -240,6 +242,7 @@ async fn build_scrub_proxy(
     dst: &Path,
     asset_id: &str,
     duration_sec: f64,
+    codec: Option<&str>,
     has_alpha: bool,
     job_guard: &Arc<JobGuard>,
 ) -> Result<(), String> {
@@ -255,7 +258,12 @@ async fn build_scrub_proxy(
         "scale='trunc(iw*sar/2)*2:ih',setsar=1,scale='if(gte(iw,ih),trunc(min(720,iw)/2)*2,-2)':'if(gte(iw,ih),-2,trunc(min(720,ih)/2)*2)':flags=bilinear";
 
     let mut cmd = ffmpeg_command_low_priority(ffmpeg);
-    cmd.args(["-y", "-i"]).arg(src).args([
+    cmd.arg("-y");
+    // Wave 7: Pass `-c:v libvpx-vp9` (or `libvpx`) BEFORE `-i` so WebM `alpha_mode=1` decodes alpha cleanly!
+    if let Some(dec) = alpha_input_decoder(codec, has_alpha) {
+        cmd.args(["-c:v", dec]);
+    }
+    cmd.arg("-i").arg(src).args([
         "-an",
         "-sn",
         "-dn",
@@ -530,6 +538,7 @@ pub async fn prepare_video_playback(
         .unwrap_or(14);
     let needs_proxy = asset.needs_proxy;
     let has_alpha = asset.has_alpha;
+    let codec_bg = asset.codec.clone();
     let src_url = asset.src_url.clone();
     let aid_bg = asset_id.clone();
     let app_bg = app.clone();
@@ -632,6 +641,7 @@ pub async fn prepare_video_playback(
                     &proxy_path,
                     &aid_bg,
                     duration_sec,
+                    codec_bg.as_deref(),
                     has_alpha,
                     &job_guard,
                 )

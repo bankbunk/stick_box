@@ -21,10 +21,61 @@ const RIGHT_DOCK_MIN = 288;
 const RIGHT_DOCK_MAX = 560;
 const STAGE_MIN_W = 440;
 const RESIZERS_W = 10; // two 5px vertical resizers
+const DOCK_WIDTHS_STORAGE_KEY = 'stickbox_dock_widths_v1';
+
+interface CachedDockWidths {
+  leftDockWidth: number | null;
+  rightDockWidth: number | null;
+}
+
+function readCachedDockWidths(): CachedDockWidths {
+  if (typeof window === 'undefined') {
+    return { leftDockWidth: null, rightDockWidth: null };
+  }
+  try {
+    const raw = window.localStorage.getItem(DOCK_WIDTHS_STORAGE_KEY);
+    if (!raw) return { leftDockWidth: null, rightDockWidth: null };
+    const parsed = JSON.parse(raw) as Partial<CachedDockWidths>;
+    return {
+      leftDockWidth:
+        typeof parsed.leftDockWidth === 'number' && Number.isFinite(parsed.leftDockWidth)
+          ? Math.round(clamp(parsed.leftDockWidth, LEFT_DOCK_MIN, LEFT_DOCK_MAX))
+          : null,
+      rightDockWidth:
+        typeof parsed.rightDockWidth === 'number' && Number.isFinite(parsed.rightDockWidth)
+          ? Math.round(clamp(parsed.rightDockWidth, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX))
+          : null,
+    };
+  } catch {
+    return { leftDockWidth: null, rightDockWidth: null };
+  }
+}
+
+function writeCachedDockWidths(
+  leftDockWidth: number | null | undefined,
+  rightDockWidth: number | null | undefined,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const payload: CachedDockWidths = {
+      leftDockWidth:
+        typeof leftDockWidth === 'number' && Number.isFinite(leftDockWidth)
+          ? Math.round(clamp(leftDockWidth, LEFT_DOCK_MIN, LEFT_DOCK_MAX))
+          : null,
+      rightDockWidth:
+        typeof rightDockWidth === 'number' && Number.isFinite(rightDockWidth)
+          ? Math.round(clamp(rightDockWidth, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX))
+          : null,
+    };
+    window.localStorage.setItem(DOCK_WIDTHS_STORAGE_KEY, JSON.stringify(payload));
+  } catch {
+    // Ignore storage quota / privacy mode errors
+  }
+}
 
 function computeSmartRightDockWidth(viewportW: number): number {
-  if (viewportW >= 1600) return 410;
-  if (viewportW >= 1500) return 350;
+  if (viewportW >= 1600) return 440;
+  if (viewportW >= 1500) return 360;
   return 300;
 }
 
@@ -145,6 +196,7 @@ function UnsavedNewDialog({
 function StudioWorkspace() {
   const {
     state,
+    system,
     settings,
     activeVideoAsset,
     toasts,
@@ -178,10 +230,17 @@ function StudioWorkspace() {
   const [viewportW, setViewportW] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1320,
   );
-  const [leftDockW, setLeftDockW] = useState<number>(272);
-  const [rightDockW, setRightDockW] = useState<number>(() =>
-    computeSmartRightDockWidth(typeof window !== 'undefined' ? window.innerWidth : 1320),
-  );
+  const [leftDockW, setLeftDockW] = useState<number>(() => {
+    const cached = readCachedDockWidths();
+    return cached.leftDockWidth ?? 272;
+  });
+  const [rightDockW, setRightDockW] = useState<number>(() => {
+    const cached = readCachedDockWidths();
+    return (
+      cached.rightDockWidth ??
+      computeSmartRightDockWidth(typeof window !== 'undefined' ? window.innerWidth : 1320)
+    );
+  });
   const [resizingSide, setResizingSide] = useState<'left' | 'right' | null>(null);
   const toastRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef(settings);
@@ -190,8 +249,9 @@ function StudioWorkspace() {
   const dockSizesRef = useRef({ left: effectiveDocks.left, right: effectiveDocks.right });
   dockSizesRef.current = { left: effectiveDocks.left, right: effectiveDocks.right };
 
-  // Hydrate persisted dock widths from settings (or apply smart responsive defaults)
+  // Hydrate persisted dock widths once bootstrap settings load (avoids frame-1 flash)
   useEffect(() => {
+    if (!system) return;
     if (typeof settings.leftDockWidth === 'number') {
       setLeftDockW(clamp(settings.leftDockWidth, LEFT_DOCK_MIN, LEFT_DOCK_MAX));
     } else {
@@ -202,7 +262,8 @@ function StudioWorkspace() {
     } else {
       setRightDockW(computeSmartRightDockWidth(window.innerWidth));
     }
-  }, [settings.leftDockWidth, settings.rightDockWidth]);
+    writeCachedDockWidths(settings.leftDockWidth, settings.rightDockWidth);
+  }, [system, settings.leftDockWidth, settings.rightDockWidth]);
 
   // Track viewport width to clamp rendered docks without clobbering saved preferences
   useEffect(() => {
@@ -251,6 +312,7 @@ function StudioWorkspace() {
         document.body.style.cursor = '';
         setResizingSide(null);
         const cur = settingsRef.current;
+        writeCachedDockWidths(dockSizesRef.current.left, dockSizesRef.current.right);
         void saveSettings({
           ...cur,
           leftDockWidth: dockSizesRef.current.left,
@@ -270,9 +332,11 @@ function StudioWorkspace() {
       const cur = settingsRef.current;
       if (side === 'left') {
         setLeftDockW(272);
+        writeCachedDockWidths(null, cur.rightDockWidth);
         void saveSettings({ ...cur, leftDockWidth: null });
       } else {
         setRightDockW(computeSmartRightDockWidth(window.innerWidth));
+        writeCachedDockWidths(cur.leftDockWidth, null);
         void saveSettings({ ...cur, rightDockWidth: null });
       }
     },
@@ -444,6 +508,7 @@ function StudioWorkspace() {
           e.preventDefault();
           seekPlayhead(
             !isMultiVideoLayers(state.layers) && activeVideoAsset ? state.timeline.inSec : 0,
+            true,
           );
           break;
         case 'ArrowLeft':

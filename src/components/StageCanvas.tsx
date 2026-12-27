@@ -251,7 +251,7 @@ export function StageCanvas() {
     setShapeKind,
     setBrush,
     setStageView,
-    setTimeline,
+    seekPlayhead,
     registerCanvasCapture,
   } = useEditor();
 
@@ -303,6 +303,8 @@ export function StageCanvas() {
   const pendingSeekRef = useRef<number | null>(null);
   const wheelSnapRef = useRef<EditorSnapshot | null>(null);
   const wheelSnapTimerRef = useRef<number | null>(null);
+  const pendingJumpSecRef = useRef<number | null>(null);
+  const lastHandledSeekNonceRef = useRef<number>(state.timeline.seekNonce);
 
   const stateRef = useRef(state);
   stateRef.current = state;
@@ -986,6 +988,32 @@ export function StageCanvas() {
     renderTick,
   ]);
 
+  // Wave 7: When an explicit user seek occurs (⏮, Home, ruler click/drag, Start Frame) during active playback,
+  // immediately jump the live RAF playhead & <video> elements without pausing playback!
+  useEffect(() => {
+    if (state.timeline.seekNonce === lastHandledSeekNonceRef.current) return;
+    lastHandledSeekNonceRef.current = state.timeline.seekNonce;
+    if (!isPlayingRef.current) return;
+
+    const target = state.timeline.playheadSec;
+    pendingJumpSecRef.current = target;
+
+    const st = stateRef.current;
+    const vid = videoRef.current;
+    if (!isMultiVideoLayers(st.layers) && vid && videoReadyRef.current && vid.readyState >= 1) {
+      const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : target;
+      try {
+        vid.currentTime = clamp(target, 0, Math.max(0, maxSec));
+        if (vid.paused && st.timeline.shuttleRate === 1 && st.timeline.speed >= 0.25 && st.timeline.speed <= 4.0) {
+          void vid.play().catch(() => {});
+        }
+      } catch {
+        // ignore transient seek errors
+      }
+    }
+    paintCanvas(target);
+  }, [paintCanvas, state.timeline.playheadSec, state.timeline.seekNonce]);
+
   // Smooth 60fps requestAnimationFrame loop playback (supports single-video, multi-video sequential/PiP, & video-less stickers)
   useEffect(() => {
     if (!state.timeline.isPlaying) {
@@ -1124,6 +1152,26 @@ export function StageCanvas() {
       const hasMulti = isMultiVideoLayers(st.layers);
       const wantNative = canUseNative(st, v);
 
+      // Wave 7: Honor explicit mid-playback jumps (⏮, Home, timeline ruler click/drag) immediately!
+      if (pendingJumpSecRef.current !== null) {
+        curPlayhead = pendingJumpSecRef.current;
+        pendingJumpSecRef.current = null;
+        if (!hasMulti && wantNative && v) {
+          const maxSec = Number.isFinite(v.duration) && v.duration > 0 ? v.duration - 0.004 : curPlayhead;
+          const clampedJump = clamp(curPlayhead, 0, Math.max(0, maxSec));
+          if (Math.abs(v.currentTime - clampedJump) > 0.015) {
+            try {
+              v.currentTime = clampedJump;
+            } catch {
+              // ignore
+            }
+          }
+          if (v.paused && !v.seeking) {
+            void v.play().catch(() => {});
+          }
+        }
+      }
+
       if (hasMulti) {
         // Multi-video playhead advances in real sticker seconds * shuttleRate (#1)
         const rate = st.timeline.shuttleRate || 1;
@@ -1188,7 +1236,7 @@ export function StageCanvas() {
 
       if (now - lastStoreSync >= 50) {
         lastStoreSync = now;
-        setTimeline({ playheadSec: curPlayhead });
+        seekPlayhead(curPlayhead, false);
       }
       paintCanvas(curPlayhead);
       rafId = requestAnimationFrame(tick);
@@ -1197,6 +1245,7 @@ export function StageCanvas() {
     rafId = requestAnimationFrame(tick);
     return () => {
       cancelAnimationFrame(rafId);
+      pendingJumpSecRef.current = null;
       const hasMulti = isMultiVideoLayers(stateRef.current.layers);
       const v = videoRef.current;
       if (v) {
@@ -1212,14 +1261,14 @@ export function StageCanvas() {
       }
       // Flush exact paused playhead to store & lastSeekTargetRef so pausing never snaps backward!
       lastSeekTargetRef.current = curPlayhead;
-      setTimeline({ playheadSec: curPlayhead });
+      seekPlayhead(curPlayhead, false);
     };
   }, [
     captureSecondaryFrame,
     captureValidVideoFrame,
     computeLayerSourceTime,
     paintCanvas,
-    setTimeline,
+    seekPlayhead,
     state.timeline.isPlaying,
     state.timeline.shuttleRate,
     videoReady,

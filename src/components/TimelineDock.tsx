@@ -79,6 +79,11 @@ const TIMELINE_STYLES = `
   flex-shrink: 0;
   margin: 0 1px;
 }
+.sb-tl-btn svg,
+.sb-tl-icon-btn svg,
+.sb-tl-shuttle-btn svg {
+  pointer-events: none;
+}
 .sb-tl-btn {
   display: inline-flex;
   align-items: center;
@@ -273,7 +278,12 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   .sb-tl-field-lbl {
     font-size: 10px;
   }
-  .sb-tl-btn {
+  .sb-tl-btn svg,
+.sb-tl-icon-btn svg,
+.sb-tl-shuttle-btn svg {
+  pointer-events: none;
+}
+.sb-tl-btn {
     padding: 0 6px;
     gap: 4px;
     font-size: 10px;
@@ -542,12 +552,52 @@ input[type='range'].studio-range.sb-tl-zoom-range {
   transition: background 80ms ease;
 }
 .sb-tl-layer-track.drop-target {
-  background: rgba(25, 118, 210, 0.11);
-  box-shadow: inset 0 0 0 1.5px rgba(25, 118, 210, 0.45);
+  background: rgba(25, 118, 210, 0.14);
+  box-shadow: inset 0 0 0 1.5px rgba(25, 118, 210, 0.55);
 }
-.sb-tl-layer-track.new-lane-drop {
-  background: rgba(25, 118, 210, 0.08);
-  border-bottom-style: dashed;
+.sb-tl-layer-track.drop-blocked {
+  background: rgba(211, 47, 47, 0.08);
+  box-shadow: inset 0 0 0 1.5px rgba(211, 47, 47, 0.35);
+}
+.sb-tl-new-lane-overlay {
+  position: sticky;
+  bottom: 0;
+  left: 0;
+  right: 0;
+  height: 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(232, 228, 217, 0.94);
+  border-top: 1.5px dashed var(--selection, #1976D2);
+  color: var(--selection, #1976D2);
+  font-size: 10.5px;
+  font-weight: 800;
+  letter-spacing: 0.03em;
+  z-index: 7;
+  pointer-events: none;
+}
+.sb-tl-new-lane-overlay.active {
+  background: rgba(25, 118, 210, 0.22);
+  border-top-style: solid;
+}
+.sb-tl-drop-ghost {
+  position: absolute;
+  top: 4px;
+  bottom: 4px;
+  border-radius: 4px;
+  border: 2px dashed var(--selection, #1976D2);
+  background: rgba(25, 118, 210, 0.22);
+  pointer-events: none;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  padding: 0 8px;
+  font-size: 10px;
+  font-weight: 800;
+  color: var(--selection, #1976D2);
+  overflow: hidden;
+  white-space: nowrap;
 }
 .sb-tl-layer-bar {
   position: absolute;
@@ -780,7 +830,6 @@ export function TimelineDock() {
   const labelsScrollRef = useRef<HTMLDivElement>(null);
   const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const laneRowRefs = useRef<Map<number, HTMLDivElement>>(new Map());
-  const newLaneRowRef = useRef<HTMLDivElement | null>(null);
   const [viewportWidth, setViewportWidth] = useState(760);
   const [windowHeight, setWindowHeight] = useState(() =>
     typeof window !== 'undefined' ? window.innerHeight : 940,
@@ -788,6 +837,13 @@ export function TimelineDock() {
   const [snapGuideSec, setSnapGuideSec] = useState<number | null>(null);
   const [draggingClipId, setDraggingClipId] = useState<string | null>(null);
   const [hoverLaneIdx, setHoverLaneIdx] = useState<number | null>(null);
+  const [blockedLaneIdx, setBlockedLaneIdx] = useState<number | null>(null);
+  const [dropGhost, setDropGhost] = useState<{
+    laneIdx: number;
+    startSec: number;
+    endSec: number;
+    label: string;
+  } | null>(null);
   const [ctxMenu, setCtxMenu] = useState<{ x: number; y: number; layerId: string } | null>(null);
 
   useEffect(() => {
@@ -963,7 +1019,8 @@ export function TimelineDock() {
   const handleJumpToLoopStart = (e: ReactMouseEvent<HTMLButtonElement>) => {
     blurButton(e);
     const loopStart = hasVideo && !isMultiVideo ? inSec : 0;
-    setTimeline({ playheadSec: loopStart }, false);
+    // Explicit seek increments seekNonce so active PREVIEW playback jumps immediately!
+    seekPlayhead(loopStart, true);
   };
 
   // -------------------------------------------------------------------------
@@ -1136,7 +1193,8 @@ export function TimelineDock() {
 
   // -------------------------------------------------------------------------
   // Pointer interactions: Shared-Lane Overlay / Multi-Video Bar Drag
-  // Supports Horizontal + Vertical Cross-Lane Drag, Magnetic Snapping, & Alt+Drag Duplicate!
+  // Supports Zero-Layout-Shift Cross-Lane Merge, Drop Ghost, 15ms Flush Tolerance,
+  // Magnetic Snapping, & Alt+Drag Duplicate!
   // -------------------------------------------------------------------------
   const startLayerBarDrag = (
     e: ReactPointerEvent<HTMLElement>,
@@ -1161,7 +1219,6 @@ export function TimelineDock() {
     let snap: EditorSnapshot | null = null;
 
     if (isAltDuplicate) {
-      // Duplicate immediately (records 1 clean undo snapshot inside store) and drag the new copy
       const cloned = duplicateLayerAt(layer.id, {
         trackIndex: currentLaneIdx ?? layer.trackIndex ?? 0,
       });
@@ -1188,32 +1245,36 @@ export function TimelineDock() {
       endSec: origEnd,
     };
 
-    // Snapshot neighbor clips on every lane at drag start so horizontal clamping & collision checks are rock-solid
-    const sameLaneNeighbors =
-      layer.type === 'video'
-        ? []
-        : overlayLayers
-            .map((other, idx) => ({ other, lane: other.trackIndex ?? idx }))
-            .filter(({ other, lane }) => other.id !== activeLayerId && lane === origLane)
-            .map(({ other }) => other);
+    // Frozen snapshot of all overlay clips per lane at drag start (never shifts mid-drag!)
+    const laneClipsMap = new Map<number, Layer[]>();
+    if (layer.type !== 'video') {
+      overlayLayers.forEach((other, idx) => {
+        if (other.id === activeLayerId) return;
+        const lIdx = other.trackIndex ?? idx;
+        const bucket = laneClipsMap.get(lIdx) ?? [];
+        bucket.push(other);
+        laneClipsMap.set(lIdx, bucket);
+      });
+    }
 
-    const leftNeighborEnd = sameLaneNeighbors.reduce(
+    const getNeighborsOnLane = (lane: number) => laneClipsMap.get(lane) ?? [];
+
+    const origLaneNeighbors = getNeighborsOnLane(origLane);
+    const origLeftNeighborEnd = origLaneNeighbors.reduce(
       (maxEnd, other) => (other.endSec <= origStart + 0.02 ? Math.max(maxEnd, other.endSec) : maxEnd),
       0,
     );
-    const rightNeighborStart = sameLaneNeighbors.reduce(
+    const origRightNeighborStart = origLaneNeighbors.reduce(
       (minStart, other) =>
         other.startSec >= origEnd - 0.02 ? Math.min(minStart, other.startSec) : minStart,
       clipDur,
     );
 
+    // 15ms touch tolerance: flush edge-to-edge clips (a.endSec === b.startSec) NEVER overlap!
     const laneFitsRange = (lane: number, s: number, end: number): boolean => {
       if (layer.type === 'video') return true;
-      for (let i = 0; i < overlayLayers.length; i++) {
-        const other = overlayLayers[i];
-        if (other.id === activeLayerId) continue;
-        const otherLane = other.trackIndex ?? i;
-        if (otherLane === lane && rangesOverlap(s, end, other.startSec, other.endSec)) {
+      for (const other of getNeighborsOnLane(lane)) {
+        if (rangesOverlap(s, end, other.startSec, other.endSec)) {
           return false;
         }
       }
@@ -1228,16 +1289,25 @@ export function TimelineDock() {
       return newLaneIdx;
     };
 
-    const detectTargetLane = (clientY: number): number | null => {
-      if (layer.type === 'video' || mode !== 'move') return null;
+    // Frozen lane bounding rects captured BEFORE any drag styling (100% locked to mouse Y!)
+    const frozenLaneRects: Array<{ laneIdx: number; top: number; bottom: number }> = [];
+    if (layer.type !== 'video') {
       for (const [laneIdx, rowEl] of laneRowRefs.current.entries()) {
         const r = rowEl.getBoundingClientRect();
-        if (clientY >= r.top && clientY <= r.bottom) return laneIdx;
+        frozenLaneRects.push({ laneIdx, top: r.top, bottom: r.bottom });
       }
-      if (newLaneRowRef.current) {
-        const r = newLaneRowRef.current.getBoundingClientRect();
-        if (clientY >= r.top && clientY <= r.bottom + 24) return newLaneIdx;
+      frozenLaneRects.sort((a, b) => a.top - b.top);
+    }
+
+    const detectTargetLane = (clientY: number): number | null => {
+      if (layer.type === 'video' || mode !== 'move' || frozenLaneRects.length === 0) return null;
+      for (const r of frozenLaneRects) {
+        if (clientY >= r.top && clientY <= r.bottom) return r.laneIdx;
       }
+      const last = frozenLaneRects[frozenLaneRects.length - 1];
+      if (clientY > last.bottom) return newLaneIdx;
+      const first = frozenLaneRects[0];
+      if (clientY < first.top) return first.laneIdx;
       return null;
     };
 
@@ -1250,23 +1320,23 @@ export function TimelineDock() {
       if (mode === 'move') {
         const span = origEnd - origStart;
         const candidateLane = detectTargetLane(ev.clientY);
-        const stayingOnOrigLane =
-          layer.type === 'video' || candidateLane === null || candidateLane === origLane;
+        const hoveringDifferentLane =
+          layer.type !== 'video' && candidateLane !== null && candidateLane !== origLane;
 
+        // Only clamp horizontally against origLane's neighbors when pointer is STILL on origLane!
+        // When hovering a different lane (e.g. dragging Track 2 -> Track 1 to merge), allow free
+        // horizontal travel so Track 2's neighbors never block sliding into an open slot on Track 1!
         let minAllowedStart = 0;
         let maxAllowedStart = Math.max(0, clipDur - span);
-
-        // #16.3: When moving horizontally on the current lane (not Alt+Drag), clamp against
-        // adjacent neighbor clips on that lane instead of creating/removing lanes mid-drag!
-        if (stayingOnOrigLane && !isAltDuplicate && layer.type !== 'video') {
-          minAllowedStart = Math.min(origStart, leftNeighborEnd);
-          maxAllowedStart = Math.max(origStart, rightNeighborStart - span);
+        if (!hoveringDifferentLane && !isAltDuplicate && layer.type !== 'video') {
+          minAllowedStart = Math.min(origStart, origLeftNeighborEnd);
+          maxAllowedStart = Math.max(origStart, origRightNeighborStart - span);
         }
 
         let nextStart = clamp(origStart + deltaClipSec, minAllowedStart, maxAllowedStart);
         let nextEnd = clamp(nextStart + span, minSpan, clipDur);
 
-        // Magnetic snap: check both leading and trailing edges of the dragged clip
+        // Magnetic snap: assign EXACT neighbor edge value (no 2-decimal drift!) so flush merges stay exact
         const snapL = findMagneticSnap(nextStart, snapTargets, bypassSnap);
         const snapR = findMagneticSnap(nextEnd, snapTargets, bypassSnap);
         const distL = Math.abs(snapL.value - nextStart);
@@ -1290,46 +1360,61 @@ export function TimelineDock() {
         }
         setSnapGuideSec(snappedAbs);
 
-        const nextStartFixed = Number(nextStart.toFixed(2));
-        const nextEndFixed = Number(nextEnd.toFixed(2));
-        latestRange = { startSec: nextStartFixed, endSec: nextEndFixed };
+        const nextStartClean = Number(nextStart.toFixed(3));
+        const nextEndClean = Number(nextEnd.toFixed(3));
+        latestRange = { startSec: nextStartClean, endSec: nextEndClean };
 
-        // #16.3: Hold cross-lane / new-lane target in hover state during drag so laneRowRefs never shift mid-drag!
         if (layer.type !== 'video') {
-          if (candidateLane !== null && candidateLane !== origLane) {
-            if (candidateLane === newLaneIdx || laneFitsRange(candidateLane, nextStartFixed, nextEndFixed)) {
+          if (hoveringDifferentLane && candidateLane !== null) {
+            const fitsTarget =
+              candidateLane === newLaneIdx ||
+              laneFitsRange(candidateLane, nextStartClean, nextEndClean);
+            if (fitsTarget) {
               pendingTargetLane = candidateLane;
               setHoverLaneIdx(candidateLane);
+              setBlockedLaneIdx(null);
+              setDropGhost(
+                candidateLane === newLaneIdx
+                  ? null
+                  : {
+                      laneIdx: candidateLane,
+                      startSec: nextStartClean,
+                      endSec: nextEndClean,
+                      label: layer.name,
+                    },
+              );
             } else {
               pendingTargetLane = null;
               setHoverLaneIdx(null);
+              setBlockedLaneIdx(candidateLane);
+              setDropGhost(null);
             }
           } else {
             pendingTargetLane = null;
             setHoverLaneIdx(null);
+            setBlockedLaneIdx(null);
+            setDropGhost(null);
           }
         }
 
-        // Only update horizontal start/end live during drag (commit trackIndex cleanly on drop!)
-        updateLayer(activeLayerId, { startSec: nextStartFixed, endSec: nextEndFixed }, false);
+        // Update live horizontal preview without altering trackIndex until clean drop
+        updateLayer(activeLayerId, { startSec: nextStartClean, endSec: nextEndClean }, false);
       } else if (mode === 'left') {
-        // #16.2: Clamp left trim edge against left neighbor's endSec on the same lane
-        const minStart = layer.type === 'video' ? 0 : leftNeighborEnd;
+        const minStart = layer.type === 'video' ? 0 : origLeftNeighborEnd;
         const maxStart = Math.max(minStart, origEnd - minSpan);
         const rawStart = clamp(origStart + deltaClipSec, minStart, maxStart);
         const snapped = findMagneticSnap(rawStart, snapTargets, bypassSnap);
         const nextStart = clamp(snapped.value, minStart, maxStart);
         setSnapGuideSec(Math.abs(nextStart - snapped.value) < 0.005 ? snapped.snappedAbs : null);
-        updateLayer(activeLayerId, { startSec: Number(nextStart.toFixed(2)) }, false);
+        updateLayer(activeLayerId, { startSec: Number(nextStart.toFixed(3)) }, false);
       } else if (mode === 'right') {
-        // #16.2: Clamp right trim edge against right neighbor's startSec on the same lane
-        const maxEnd = layer.type === 'video' ? clipDur : Math.min(clipDur, rightNeighborStart);
+        const maxEnd = layer.type === 'video' ? clipDur : Math.min(clipDur, origRightNeighborStart);
         const minEnd = Math.min(maxEnd, origStart + minSpan);
         const rawEnd = clamp(origEnd + deltaClipSec, minEnd, maxEnd);
         const snapped = findMagneticSnap(rawEnd, snapTargets, bypassSnap);
         const nextEnd = clamp(snapped.value, minEnd, maxEnd);
         setSnapGuideSec(Math.abs(nextEnd - snapped.value) < 0.005 ? snapped.snappedAbs : null);
-        updateLayer(activeLayerId, { endSec: Number(nextEnd.toFixed(2)) }, false);
+        updateLayer(activeLayerId, { endSec: Number(nextEnd.toFixed(3)) }, false);
       }
     };
 
@@ -1341,20 +1426,32 @@ export function TimelineDock() {
       setSnapGuideSec(null);
       setDraggingClipId(null);
       setHoverLaneIdx(null);
+      setBlockedLaneIdx(null);
+      setDropGhost(null);
     };
 
     const onUp = () => {
       cleanup();
       if (mode === 'move' && layer.type !== 'video') {
-        // Commit target lane cleanly on drop (and auto-place Alt+Drag on a free lane if overlapping!)
         let finalLane = pendingTargetLane ?? origLane;
-        if (!laneFitsRange(finalLane, latestRange.startSec, latestRange.endSec)) {
-          finalLane = findFreeLaneForRange(latestRange.startSec, latestRange.endSec, finalLane);
+        if (finalLane !== newLaneIdx && !laneFitsRange(finalLane, latestRange.startSec, latestRange.endSec)) {
+          // If dropped on a blocked cross-lane spot, bounce back cleanly to origLane (or free lane on Alt+Drag)
+          if (!isAltDuplicate && laneFitsRange(origLane, latestRange.startSec, latestRange.endSec)) {
+            finalLane = origLane;
+          } else {
+            finalLane = findFreeLaneForRange(latestRange.startSec, latestRange.endSec, finalLane);
+          }
         }
-        if (finalLane !== origLane || isAltDuplicate) {
-          updateLayer(activeLayerId, { trackIndex: finalLane }, false);
-          changed = true;
-        }
+        updateLayer(
+          activeLayerId,
+          {
+            startSec: latestRange.startSec,
+            endSec: latestRange.endSec,
+            trackIndex: finalLane,
+          },
+          false,
+        );
+        changed = true;
       }
       if (changed && snap) commitSnapshot(snap);
     };
@@ -1403,10 +1500,10 @@ export function TimelineDock() {
   const inPx = secToPx(inSec);
   const outPx = secToPx(outSec);
 
-  // #23: Only count overlay lane rows when timeline.showLayerTracks is actually open!
+  // Wave 7 (#103/#105): Keep dockHeight 100% invariant during drags (NEVER include draggingClipId!)
   const visibleLaneCount =
     (isMultiVideo ? videoLayers.length : 0) +
-    (timeline.showLayerTracks ? Math.max(1, overlayLanes.length) + (draggingClipId ? 1 : 0) : 0);
+    (timeline.showLayerTracks ? Math.max(1, overlayLanes.length) : 0);
   const desiredExpandedHeight = Math.min(340, 178 + visibleLaneCount * LANE_ROW_H + 14);
   const maxResponsiveHeight = Math.max(178, Math.floor(windowHeight * 0.36));
   const dockHeight =
@@ -1714,37 +1811,26 @@ export function TimelineDock() {
                 </div>
               ))}
 
-          {/* Shared Overlay Lanes */}
+          {/* Shared Overlay Lanes (zero rows added/removed during drag!) */}
           {timeline.showLayerTracks &&
             (overlayLanes.length > 0 ? (
-              <>
-                {overlayLanes.map(({ laneIdx, clips }, visualIdx) => {
-                  const hasSelected = clips.some((c) => c.id === selectedLayerId);
-                  return (
-                    <div
-                      key={`lane-lbl-${laneIdx}`}
-                      className={`sb-tl-label-row${hasSelected ? ' selected-lane' : ''}${
-                        hoverLaneIdx === laneIdx ? ' drop-lane' : ''
-                      }`}
-                      title={`Track ${overlayLanes.length - visualIdx} (${clips.length} clip${clips.length > 1 ? 's' : ''})`}
-                    >
-                      <span>Track {overlayLanes.length - visualIdx}</span>
-                      <span className="mono" style={{ fontSize: 9.5 }}>
-                        {clips.length}
-                      </span>
-                    </div>
-                  );
-                })}
-                {draggingClipId && (
+              overlayLanes.map(({ laneIdx, clips }, visualIdx) => {
+                const hasSelected = clips.some((c) => c.id === selectedLayerId);
+                return (
                   <div
-                    className={`sb-tl-label-row new-lane${
-                      hoverLaneIdx === newLaneIdx ? ' drop-lane' : ''
+                    key={`lane-lbl-${laneIdx}`}
+                    className={`sb-tl-label-row${hasSelected ? ' selected-lane' : ''}${
+                      hoverLaneIdx === laneIdx ? ' drop-lane' : ''
                     }`}
+                    title={`Track ${overlayLanes.length - visualIdx} (${clips.length} clip${clips.length > 1 ? 's' : ''})`}
                   >
-                    + New Track
+                    <span>Track {overlayLanes.length - visualIdx}</span>
+                    <span className="mono" style={{ fontSize: 9.5 }}>
+                      {clips.length}
+                    </span>
                   </div>
-                )}
-              </>
+                );
+              })
             ) : (
               <div
                 style={{
@@ -1918,68 +2004,96 @@ export function TimelineDock() {
             {timeline.showLayerTracks &&
               (overlayLanes.length > 0 ? (
                 <>
-                  {overlayLanes.map(({ laneIdx, clips }) => (
-                    <div
-                      key={`lane-${laneIdx}`}
-                      ref={(el) => {
-                        if (el) laneRowRefs.current.set(laneIdx, el);
-                        else laneRowRefs.current.delete(laneIdx);
-                      }}
-                      className={`sb-tl-layer-track${
-                        hoverLaneIdx === laneIdx ? ' drop-target' : ''
-                      }`}
-                      onPointerDown={startScrub}
-                    >
-                      {clips.map((layer) => {
-                        const barStartSec = clipSecToAbsSec(layer.startSec);
-                        const barEndSec = clipSecToAbsSec(layer.endSec);
-                        const leftPx = secToPx(barStartSec);
-                        const rightPx = secToPx(barEndSec);
-                        const widthPx = Math.max(20, rightPx - leftPx);
+                  {overlayLanes.map(({ laneIdx, clips }) => {
+                    const laneGhost = dropGhost && dropGhost.laneIdx === laneIdx ? dropGhost : null;
+                    return (
+                      <div
+                        key={`lane-${laneIdx}`}
+                        ref={(el) => {
+                          if (el) laneRowRefs.current.set(laneIdx, el);
+                          else laneRowRefs.current.delete(laneIdx);
+                        }}
+                        className={`sb-tl-layer-track${
+                          hoverLaneIdx === laneIdx ? ' drop-target' : ''
+                        }${blockedLaneIdx === laneIdx ? ' drop-blocked' : ''}`}
+                        onPointerDown={startScrub}
+                      >
+                        {clips.map((layer) => {
+                          const barStartSec = clipSecToAbsSec(layer.startSec);
+                          const barEndSec = clipSecToAbsSec(layer.endSec);
+                          const leftPx = secToPx(barStartSec);
+                          const rightPx = secToPx(barEndSec);
+                          const widthPx = Math.max(20, rightPx - leftPx);
+                          const isBeingMovedElsewhere =
+                            draggingClipId === layer.id &&
+                            hoverLaneIdx !== null &&
+                            hoverLaneIdx !== laneIdx;
 
-                        return (
-                          <div
-                            key={layer.id}
-                            className={`sb-tl-layer-bar type-${layer.type}${
-                              layer.id === selectedLayerId ? ' selected' : ''
-                            }${!layer.visible ? ' hidden-layer' : ''}`}
-                            style={{ left: `${leftPx}px`, width: `${widthPx}px` }}
-                            onPointerDown={(e) => startLayerBarDrag(e, layer, 'move', laneIdx)}
-                            onContextMenu={(e) => openClipContextMenu(e, layer)}
-                            title={`${layer.name}: ${layer.startSec.toFixed(2)}s – ${layer.endSec.toFixed(2)}s · Drag to move/cross-lane · Alt+Drag to duplicate · Ctrl bypasses snap · Right-click menu`}
-                          >
+                          return (
                             <div
-                              className="sb-tl-layer-handle left"
-                              onPointerDown={(e) => startLayerBarDrag(e, layer, 'left', laneIdx)}
-                              title="Drag layer appear time (magnetically snaps; hold Ctrl to disable)"
-                            />
-                            <span
-                              dir="ltr"
+                              key={layer.id}
+                              className={`sb-tl-layer-bar type-${layer.type}${
+                                layer.id === selectedLayerId ? ' selected' : ''
+                              }${!layer.visible ? ' hidden-layer' : ''}`}
                               style={{
-                                overflow: 'hidden',
-                                textOverflow: 'ellipsis',
-                                pointerEvents: 'none',
+                                left: `${leftPx}px`,
+                                width: `${widthPx}px`,
+                                opacity: isBeingMovedElsewhere ? 0.35 : undefined,
                               }}
+                              onPointerDown={(e) => startLayerBarDrag(e, layer, 'move', laneIdx)}
+                              onContextMenu={(e) => openClipContextMenu(e, layer)}
+                              title={`${layer.name}: ${layer.startSec.toFixed(2)}s – ${layer.endSec.toFixed(2)}s · Drag to move/merge across tracks · Alt+Drag to duplicate · Ctrl bypasses snap · Right-click menu`}
                             >
-                              <bdi>{layer.name}</bdi> · {layer.startSec.toFixed(1)}–{layer.endSec.toFixed(1)}s
-                            </span>
-                            <div
-                              className="sb-tl-layer-handle right"
-                              onPointerDown={(e) => startLayerBarDrag(e, layer, 'right', laneIdx)}
-                              title="Drag layer disappear time (magnetically snaps; hold Ctrl to disable)"
-                            />
+                              <div
+                                className="sb-tl-layer-handle left"
+                                onPointerDown={(e) => startLayerBarDrag(e, layer, 'left', laneIdx)}
+                                title="Drag layer appear time (magnetically snaps; hold Ctrl to disable)"
+                              />
+                              <span
+                                dir="ltr"
+                                style={{
+                                  overflow: 'hidden',
+                                  textOverflow: 'ellipsis',
+                                  pointerEvents: 'none',
+                                }}
+                              >
+                                <bdi>{layer.name}</bdi> · {layer.startSec.toFixed(1)}–{layer.endSec.toFixed(1)}s
+                              </span>
+                              <div
+                                className="sb-tl-layer-handle right"
+                                onPointerDown={(e) => startLayerBarDrag(e, layer, 'right', laneIdx)}
+                                title="Drag layer disappear time (magnetically snaps; hold Ctrl to disable)"
+                              />
+                            </div>
+                          );
+                        })}
+
+                        {/* Crisp drop-ghost preview when merging onto another lane */}
+                        {laneGhost && (
+                          <div
+                            className="sb-tl-drop-ghost"
+                            style={{
+                              left: `${secToPx(clipSecToAbsSec(laneGhost.startSec))}px`,
+                              width: `${Math.max(
+                                20,
+                                secToPx(clipSecToAbsSec(laneGhost.endSec)) -
+                                  secToPx(clipSecToAbsSec(laneGhost.startSec)),
+                              )}px`,
+                            }}
+                          >
+                            <bdi>{laneGhost.label}</bdi> · {laneGhost.startSec.toFixed(1)}–
+                            {laneGhost.endSec.toFixed(1)}s
                           </div>
-                        );
-                      })}
+                        )}
+                      </div>
+                    );
+                  })}
+
+                  {/* Zero-layout-shift new-track drop overlay (appears only when dragging below last lane!) */}
+                  {draggingClipId && hoverLaneIdx === newLaneIdx && (
+                    <div className="sb-tl-new-lane-overlay active">
+                      + Drop here to create new track
                     </div>
-                  ))}
-                  {draggingClipId && (
-                    <div
-                      ref={newLaneRowRef}
-                      className={`sb-tl-layer-track new-lane-drop${
-                        hoverLaneIdx === newLaneIdx ? ' drop-target' : ''
-                      }`}
-                    />
                   )}
                 </>
               ) : (

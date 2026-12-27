@@ -227,14 +227,18 @@ const LAYERS_STYLES = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 24px;
+  height: 24px;
   border: none;
   border-radius: 3px;
   background: transparent;
   color: var(--ink-muted, #635F56);
   cursor: pointer;
   padding: 0;
+}
+.sb-lyr-act svg,
+.sb-lyr-add-btn svg {
+  pointer-events: none;
 }
 .sb-lyr-act:hover:not(:disabled) {
   background: rgba(45,45,45,0.1);

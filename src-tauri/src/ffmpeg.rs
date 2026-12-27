@@ -235,6 +235,19 @@ fn select_primary_video_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStre
         .or_else(|| streams.iter().find(|s| s.codec_type.as_deref() == Some("video")))
 }
 
+/// Returns the explicit FFmpeg input decoder name (`-c:v <dec>`) needed BEFORE `-i` for alpha WebM streams.
+/// FFmpeg's built-in VP8/VP9 decoders ignore WebM `alpha_mode=1` side-data; `libvpx`/`libvpx-vp9` preserve alpha!
+pub fn alpha_input_decoder(codec: Option<&str>, has_alpha: bool) -> Option<&'static str> {
+    if !has_alpha {
+        return None;
+    }
+    match codec.map(|c| c.to_ascii_lowercase()).as_deref() {
+        Some("vp9") => Some("libvpx-vp9"),
+        Some("vp8") => Some("libvpx"),
+        _ => None,
+    }
+}
+
 pub fn pix_fmt_has_alpha(pix_fmt: &str) -> bool {
     let pf = pix_fmt.to_ascii_lowercase();
     pf.starts_with("yuva")
@@ -449,8 +462,10 @@ pub async fn probe_media(
     let alpha_mode_tag = vstream
         .tags
         .as_ref()
-        .and_then(|t| t.get("alpha_mode").or_else(|| t.get("ALPHA_MODE")))
-        .map(|v| v.trim() == "1")
+        .map(|tags| {
+            tags.iter()
+                .any(|(k, v)| k.eq_ignore_ascii_case("alpha_mode") && v.trim() == "1")
+        })
         .unwrap_or(false);
     let has_alpha = alpha_mode_tag
         || pix_fmt

@@ -129,14 +129,23 @@ const PROPERTIES_STYLES = `
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
   padding: 0;
   border: 1px solid transparent;
   border-radius: 4px;
   background: transparent;
   color: var(--ink-muted, #635F56);
   cursor: pointer;
+}
+.sb-prop-reset-btn svg,
+.sb-prop-btn svg,
+.sb-prop-seg-btn svg,
+.sb-prop-shape-btn svg,
+.sb-prop-hint-btn svg,
+.sb-fp-trigger svg {
+  pointer-events: none;
 }
 .sb-prop-reset-btn:hover {
   background: var(--bg-hover, #E2DDD0);
@@ -190,7 +199,7 @@ const PROPERTIES_STYLES = `
   flex-direction: column;
   gap: 10px;
 }
-@container inspector (min-width: 390px) {
+@container inspector (min-width: 430px) {
   .sb-prop-cards-grid {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -303,6 +312,7 @@ const PROPERTIES_STYLES = `
   justify-content: center;
   gap: 5px;
   height: 28px;
+  min-width: 28px;
   padding: 0 9px;
   border: 1.5px solid var(--border-ink, #2D2D2D);
   border-radius: var(--r-sm, 4px);
@@ -312,6 +322,7 @@ const PROPERTIES_STYLES = `
   font-weight: 700;
   cursor: pointer;
   box-shadow: 0 1px 0 var(--border-ink, #2D2D2D);
+  flex-shrink: 0;
 }
 .sb-prop-btn:hover:not(:disabled) {
   background: var(--bg-hover, #E2DDD0);
@@ -2644,12 +2655,13 @@ function VideoInspector({
           </div>
         </div>
 
-        {/* Pan X / Pan Y */}
-        <div className="sb-prop-grid2">
+        {/* Row 1 (full 2-col row): Pan X | Pan Y */}
+        <div className="sb-prop-grid2 sb-prop-span2">
           <div className="sb-prop-field">
             <span className="sb-prop-lbl">Pan X</span>
             <StudioStepper
               compact
+              ariaLabel="Pan X"
               value={Math.round(layer.panX)}
               min={-512}
               max={512}
@@ -2662,6 +2674,7 @@ function VideoInspector({
             <span className="sb-prop-lbl">Pan Y</span>
             <StudioStepper
               compact
+              ariaLabel="Pan Y"
               value={Math.round(layer.panY)}
               min={-512}
               max={512}
@@ -2672,14 +2685,15 @@ function VideoInspector({
           </div>
         </div>
 
-        {/* Rotation + Flip H/V */}
-        <div className="sb-prop-grid2">
+        {/* Row 2 (full 2-col row): Rotation (+90°) | Flip (H / V) */}
+        <div className="sb-prop-grid2 sb-prop-span2">
           <div className="sb-prop-field">
             <span className="sb-prop-lbl">Rotation</span>
             <div className="sb-prop-row">
-              <div style={{ flex: 1 }}>
+              <div style={{ flex: 1, minWidth: 0 }}>
                 <StudioStepper
                   compact
+                  ariaLabel="Video Rotation"
                   value={layer.rotationDeg}
                   min={-180}
                   max={180}
@@ -2691,14 +2705,15 @@ function VideoInspector({
               <button
                 type="button"
                 className="sb-prop-btn"
-                style={{ padding: '0 6px' }}
+                style={{ width: 28, padding: 0 }}
                 title="Rotate +90°"
+                aria-label="Rotate +90 degrees"
                 onClick={() => {
                   const next = ((layer.rotationDeg + 90 + 180) % 360) - 180;
                   onUpdate({ rotationDeg: next });
                 }}
               >
-                <RotateCw size={12} />
+                <RotateCw size={13} />
               </button>
             </div>
           </div>
@@ -2711,6 +2726,7 @@ function VideoInspector({
                 className={`sb-prop-btn${layer.flipH ? ' active' : ''}`}
                 style={{ flex: 1 }}
                 title="Flip Horizontal"
+                aria-label="Flip Horizontal"
                 onClick={() => onUpdate({ flipH: !layer.flipH })}
               >
                 <FlipHorizontal2 size={13} />
@@ -2720,6 +2736,7 @@ function VideoInspector({
                 className={`sb-prop-btn${layer.flipV ? ' active' : ''}`}
                 style={{ flex: 1 }}
                 title="Flip Vertical"
+                aria-label="Flip Vertical"
                 onClick={() => onUpdate({ flipV: !layer.flipV })}
               >
                 <FlipVertical2 size={13} />

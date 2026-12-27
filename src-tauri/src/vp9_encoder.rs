@@ -12,7 +12,8 @@ use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 use crate::ffmpeg::{
-    ffmpeg_command, parse_progress_line, probe_media, resolve_ffmpeg, FfmpegProgressUpdate,
+    alpha_input_decoder, ffmpeg_command, parse_progress_line, probe_media, resolve_ffmpeg,
+    FfmpegProgressUpdate,
 };
 use crate::models::{
     AppSettings, AppState, ExportFinishedEvent, ExportJobAck, ExportProgressEvent,
@@ -159,29 +160,40 @@ pub fn choose_initial_fps(duration_sec: f64, has_alpha: bool, target_max_bytes: 
     }
 }
 
-/// Generate a supersampled 4x4 anti-aliased 512x512 grayscale mask PNG for `alphamerge` (<5 ms).
-pub fn generate_mask_png(kind: &str, radius_px: f32, out_path: &Path) -> Result<(), String> {
-    const W: usize = 512;
-    const H: usize = 512;
-    let mut pixels = vec![0u8; W * H];
+/// Generate a supersampled 4x4 anti-aliased grayscale mask PNG at exact `(width, height)` for `alphamerge`.
+/// - For full-frame stickers (`zoom >= 1.0`): called with `(512, 512, kind, radius_px)`.
+/// - For zoomed-out PiP videos (`zoom < 1.0`): called with `(sw, sh, kind, radius_px * min(sw, sh) / 512.0)`
+///   so the mask clips the PiP video rectangle in local space BEFORE rotate/pad/crop!
+pub fn generate_mask_png(
+    width: u32,
+    height: u32,
+    kind: &str,
+    radius_px: f32,
+    out_path: &Path,
+) -> Result<(), String> {
+    let w_usize = width.max(2) as usize;
+    let h_usize = height.max(2) as usize;
+    let mut pixels = vec![0u8; w_usize * h_usize];
 
     let is_circle = kind.eq_ignore_ascii_case("circle");
+    let half_w = (w_usize as f32) * 0.5;
+    let half_h = (h_usize as f32) * 0.5;
+    let min_half = half_w.min(half_h);
     let r = if is_circle {
-        256.0f32
+        min_half
     } else {
-        radius_px.clamp(0.0, 256.0)
+        radius_px.clamp(0.0, min_half)
     };
-    let half = 256.0f32;
-    let bx = half - r;
-    let by = half - r;
+    let bx = half_w - r;
+    let by = half_h - r;
 
-    for y in 0..H {
-        for x in 0..W {
+    for y in 0..h_usize {
+        for x in 0..w_usize {
             let mut inside = 0u32;
             for sy in 0..4 {
-                let py = (y as f32) + (sy as f32 + 0.5) * 0.25 - half;
+                let py = (y as f32) + (sy as f32 + 0.5) * 0.25 - half_h;
                 for sx in 0..4 {
-                    let px = (x as f32) + (sx as f32 + 0.5) * 0.25 - half;
+                    let px = (x as f32) + (sx as f32 + 0.5) * 0.25 - half_w;
                     let hit = if is_circle {
                         px * px + py * py <= r * r
                     } else {
@@ -197,7 +209,7 @@ pub fn generate_mask_png(kind: &str, radius_px: f32, out_path: &Path) -> Result<
                     }
                 }
             }
-            pixels[y * W + x] = ((inside * 255 + 8) / 16) as u8;
+            pixels[y * w_usize + x] = ((inside * 255 + 8) / 16) as u8;
         }
     }
 
@@ -206,8 +218,8 @@ pub fn generate_mask_png(kind: &str, radius_px: f32, out_path: &Path) -> Result<
             .map_err(|e| format!("Failed to create mask dir: {e}"))?;
     }
     let file = File::create(out_path).map_err(|e| format!("Failed to create mask png: {e}"))?;
-    let w = BufWriter::new(file);
-    let mut encoder = png::Encoder::new(w, W as u32, H as u32);
+    let writer_buf = BufWriter::new(file);
+    let mut encoder = png::Encoder::new(writer_buf, w_usize as u32, h_usize as u32);
     encoder.set_color(png::ColorType::Grayscale);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder
@@ -217,6 +229,20 @@ pub fn generate_mask_png(kind: &str, radius_px: f32, out_path: &Path) -> Result<
         .write_image_data(&pixels)
         .map_err(|e| format!("PNG write error: {e}"))?;
     Ok(())
+}
+
+pub fn compute_scaled_video_dims(orig_w: u32, orig_h: u32, zoom: f64) -> (u32, u32) {
+    let z = zoom.clamp(0.05, 10.0);
+    let base_scale = (512.0 / orig_w.max(1) as f64).max(512.0 / orig_h.max(1) as f64);
+    let mut sw = ((orig_w as f64 * base_scale * z).round() as u32).max(2);
+    let mut sh = ((orig_h as f64 * base_scale * z).round() as u32).max(2);
+    if sw % 2 != 0 {
+        sw += 1;
+    }
+    if sh % 2 != 0 {
+        sh += 1;
+    }
+    (sw, sh)
 }
 
 /// Read an EBML Element ID (1..4 bytes, preserving the leading marker bit per Matroska spec).
@@ -428,8 +454,10 @@ pub fn effective_videos(req: &ExportStickerRequest) -> Vec<ExportVideoSpec> {
 pub struct PreparedVideoInput {
     pub spec: ExportVideoSpec,
     pub dims: (u32, u32),
+    pub codec: Option<String>,
     pub has_alpha: bool,
     pub mask_path: Option<PathBuf>,
+    pub local_space_mask: bool,
     pub tl_start: f64,
     pub tl_end: f64,
 }
@@ -544,16 +572,9 @@ pub fn build_filter_complex_multi(
         let v = &pv.spec;
         let (orig_w, orig_h) = pv.dims;
         let speed = v.speed.clamp(0.1, 10.0);
-        let zoom = v.zoom.clamp(0.05, 10.0);
-        let base_scale = (512.0 / orig_w.max(1) as f64).max(512.0 / orig_h.max(1) as f64);
-        let mut sw = ((orig_w as f64 * base_scale * zoom).round() as i32).max(2);
-        let mut sh = ((orig_h as f64 * base_scale * zoom).round() as i32).max(2);
-        if sw % 2 != 0 {
-            sw += 1;
-        }
-        if sh % 2 != 0 {
-            sh += 1;
-        }
+        let (sw_u, sh_u) = compute_scaled_video_dims(orig_w, orig_h, v.zoom);
+        let sw = sw_u as i32;
+        let sh = sh_u as i32;
 
         // Shift PTS to exact timeline_start_sec so sequential/PiP clips play at their timeline offset
         let pts_expr = if pv.tl_start > 0.001 {
@@ -562,27 +583,56 @@ pub fn build_filter_complex_multi(
             format!("(PTS-STARTPTS)/{speed:.6}")
         };
 
-        let mut vchain = format!(
+        let mut pre_chain = format!(
             "[{v_inp}:v]setpts={pts_expr},fps={fps},scale={sw}:{sh}:flags={algo},setsar=1"
         );
         if v.flip_h {
-            vchain.push_str(",hflip");
+            pre_chain.push_str(",hflip");
         }
         if v.flip_v {
-            vchain.push_str(",vflip");
+            pre_chain.push_str(",vflip");
         }
         // #12: Only denoise when global output AND this source video have no alpha
         if denoise && !has_alpha && !pv.has_alpha {
-            vchain.push_str(",hqdn3d=1.5:1.5:4:4");
+            pre_chain.push_str(",hqdn3d=1.5:1.5:4:4");
         }
-        vchain.push_str(",format=rgba");
+        pre_chain.push_str(",format=rgba");
+
+        // Wave 7: When `local_space_mask` is true (`zoom < 1.0` PiP), apply the `(sw, sh)` multiplied alpha mask
+        // BEFORE `rotate` / `pad` / `crop` so the circular/rounded PiP mask moves, pans, and rotates WITH the PiP!
+        let post_source_lbl = if let (Some(m_idx), true) = (m_inp, pv.local_space_mask) {
+            let local_in = format!("vid_loc_{k}");
+            let local_out = format!("vid_loc_m_{k}");
+            pre_chain.push_str(&format!("[{local_in}]"));
+            parts.push(pre_chain);
+            parts.push(format!(
+                "[{local_in}]split=2[vrgb_{k}][va_src_{k}];\
+                 [va_src_{k}]alphaextract[va_{k}];\
+                 [{m_idx}:v]fps={fps},format=gray[vm_{k}];\
+                 [va_{k}][vm_{k}]blend=all_mode=multiply:shortest=1[va_mul_{k}];\
+                 [vrgb_{k}][va_mul_{k}]alphamerge[{local_out}]"
+            ));
+            Some(local_out)
+        } else {
+            None
+        };
+
+        let mut vchain = match post_source_lbl {
+            Some(ref lbl) => format!("[{lbl}]"),
+            None => pre_chain,
+        };
+        let mut need_comma = post_source_lbl.is_none();
 
         let has_rot = v.rotation_deg.abs() > 0.01;
         if has_rot {
             let rad = v.rotation_deg.to_radians();
+            if need_comma {
+                vchain.push(',');
+            }
             vchain.push_str(&format!(
-                ",rotate={rad:.6}:c=0x00000000:ow=rotw({rad:.6}):oh=roth({rad:.6})"
+                "rotate={rad:.6}:c=0x00000000:ow=rotw({rad:.6}):oh=roth({rad:.6})"
             ));
+            need_comma = true;
         }
 
         let covers_unrotated = !has_rot && {
@@ -596,8 +646,11 @@ pub fn build_filter_complex_multi(
         let cx_expr = format!("clip((iw-512)/2-({:.2}),0,iw-512)", v.pan_x);
         let cy_expr = format!("clip((ih-512)/2-({:.2}),0,ih-512)", v.pan_y);
 
+        if need_comma {
+            vchain.push(',');
+        }
         if covers_unrotated {
-            vchain.push_str(&format!(",crop=512:512:'{cx_expr}':'{cy_expr}'"));
+            vchain.push_str(&format!("crop=512:512:'{cx_expr}':'{cy_expr}'"));
         } else {
             let need_x = if has_rot {
                 (v.pan_x.abs().ceil() as i32) + 288
@@ -612,7 +665,7 @@ pub fn build_filter_complex_multi(
             let pad_w_add = ((need_x * 2) + 1) & !1;
             let pad_h_add = ((need_y * 2) + 1) & !1;
             vchain.push_str(&format!(
-                ",pad=max(iw\\,512)+{pad_w_add}:max(ih\\,512)+{pad_h_add}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,crop=512:512:'{cx_expr}':'{cy_expr}'"
+                "pad=max(iw\\,512)+{pad_w_add}:max(ih\\,512)+{pad_h_add}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,crop=512:512:'{cx_expr}':'{cy_expr}'"
             ));
         }
 
@@ -625,7 +678,8 @@ pub fn build_filter_complex_multi(
         vchain.push_str(&format!("[{raw_lbl}]"));
         parts.push(vchain);
 
-        if let Some(m_idx) = m_inp {
+        // Full-frame mask (`zoom >= 1.0`): apply 512x512 mask after crop
+        if let (Some(m_idx), false) = (m_inp, pv.local_space_mask) {
             let masked_lbl = format!("vid_masked_{k}");
             parts.push(format!(
                 "[{raw_lbl}]split=2[vrgb_{k}][va_src_{k}];\
@@ -934,6 +988,10 @@ async fn run_ffmpeg_encode_pass(
         let speed = v.speed.clamp(0.1, 10.0);
         let clip_tl_dur = (pv.tl_end - pv.tl_start).max(0.1);
         let src_read_dur = clip_tl_dur * speed + 0.15;
+        // Wave 7: Pass `-c:v libvpx-vp9` (or `libvpx`) BEFORE `-i` so WebM `alpha_mode=1` decodes alpha cleanly!
+        if let Some(dec) = alpha_input_decoder(pv.codec.as_deref(), pv.has_alpha) {
+            cmd.args(["-c:v", dec]);
+        }
         if v.start_sec > 0.001 {
             cmd.args(["-ss", &format!("{:.4}", v.start_sec)]);
         }
@@ -1329,9 +1387,16 @@ async fn execute_export_inner(
             .min(duration_sec)
             .max(tl_start + 0.05);
 
+        let local_space_mask = !v.mask_kind.eq_ignore_ascii_case("none") && v.zoom < 1.0;
         let mask_path = if !v.mask_kind.eq_ignore_ascii_case("none") {
             let mp = work_dir.join(format!("mask_{idx}.png"));
-            generate_mask_png(&v.mask_kind, v.mask_radius_px as f32, &mp)?;
+            if local_space_mask {
+                let (sw, sh) = compute_scaled_video_dims(probe.width, probe.height, v.zoom);
+                let local_r = (v.mask_radius_px as f32) * (sw.min(sh) as f32) / 512.0;
+                generate_mask_png(sw, sh, &v.mask_kind, local_r, &mp)?;
+            } else {
+                generate_mask_png(512, 512, &v.mask_kind, v.mask_radius_px as f32, &mp)?;
+            }
             Some(mp)
         } else {
             None
@@ -1340,8 +1405,10 @@ async fn execute_export_inner(
         prepared_videos.push(PreparedVideoInput {
             spec: v,
             dims: (probe.width, probe.height),
+            codec: probe.codec,
             has_alpha: probe.has_alpha,
             mask_path,
+            local_space_mask,
             tl_start,
             tl_end,
         });
@@ -1868,9 +1935,9 @@ mod tests {
     }
 
     #[test]
-    fn test_generate_mask_png_circle_and_rounded() {
+    fn test_generate_mask_png_circle_and_pip_local() {
         let circle_path = std::env::temp_dir().join(format!("stickbox_mask_c_{}.png", Uuid::new_v4()));
-        generate_mask_png("circle", 0.0, &circle_path).unwrap();
+        generate_mask_png(512, 512, "circle", 0.0, &circle_path).unwrap();
         let decoder = png::Decoder::new(File::open(&circle_path).unwrap());
         let mut reader = decoder.read_info().unwrap();
         let mut data = vec![0; reader.output_buffer_size()];
@@ -1880,6 +1947,19 @@ mod tests {
         assert_eq!(data[0], 0);
         assert_eq!(data[256 * 512 + 256], 255);
         let _ = std::fs::remove_file(&circle_path);
+
+        // Local-space PiP mask (e.g. 230x410 rounded rect)
+        let pip_path = std::env::temp_dir().join(format!("stickbox_mask_pip_{}.png", Uuid::new_v4()));
+        generate_mask_png(230, 410, "rounded", 32.0, &pip_path).unwrap();
+        let dec2 = png::Decoder::new(File::open(&pip_path).unwrap());
+        let mut r2 = dec2.read_info().unwrap();
+        let mut d2 = vec![0; r2.output_buffer_size()];
+        let info2 = r2.next_frame(&mut d2).unwrap();
+        assert_eq!(info2.width, 230);
+        assert_eq!(info2.height, 410);
+        assert_eq!(d2[0], 0);
+        assert_eq!(d2[205 * 230 + 115], 255);
+        let _ = std::fs::remove_file(&pip_path);
     }
 
     #[test]
@@ -1946,8 +2026,10 @@ mod tests {
         let pvs = vec![PreparedVideoInput {
             spec: vid,
             dims: (1080, 1920),
+            codec: Some("h264".into()),
             has_alpha: false,
             mask_path: Some(PathBuf::from("mask_0.png")),
+            local_space_mask: false,
             tl_start: 0.0,
             tl_end: 3.0,
         }];
@@ -2069,24 +2151,30 @@ mod tests {
             PreparedVideoInput {
                 spec: clip_a,
                 dims: (1080, 1920),
+                codec: Some("h264".into()),
                 has_alpha: false,
                 mask_path: None,
+                local_space_mask: false,
                 tl_start: 0.0,
                 tl_end: 3.0,
             },
             PreparedVideoInput {
                 spec: clip_b,
                 dims: (1080, 1920),
+                codec: Some("h264".into()),
                 has_alpha: false,
                 mask_path: None,
+                local_space_mask: false,
                 tl_start: 3.0,
                 tl_end: 6.0,
             },
             PreparedVideoInput {
                 spec: pip,
                 dims: (512, 512),
+                codec: Some("vp9".into()),
                 has_alpha: true,
                 mask_path: Some(PathBuf::from("mask_2.png")),
+                local_space_mask: true,
                 tl_start: 1.0,
                 tl_end: 5.0,
             },
@@ -2098,7 +2186,10 @@ mod tests {
         // Sequential clip B shifts PTS by +3.0/TB and PiP shifts PTS by +1.0/TB
         assert!(fc.contains("+3.000000/TB"));
         assert!(fc.contains("+1.000000/TB"));
-        // PiP mask uses input [3:v] (inputs 0=a, 1=b, 2=pip, 3=mask_2, 4=ov0, 5=ov1)
+        // Wave 7: PiP (`zoom=0.45 < 1.0`) applies local-space mask `[vid_loc_2] -> [vid_loc_m_2]` BEFORE `pad`/`crop`!
+        let p_loc_mask = fc.find("[vid_loc_m_2]").unwrap();
+        let p_pip_pad = fc.find("[vid_loc_m_2]pad=").unwrap();
+        assert!(p_loc_mask < p_pip_pad);
         assert!(fc.contains("[3:v]fps=24,format=gray[vm_2]"));
         assert!(fc.contains("[4:v]overlay=0:0:format=rgb"));
         assert!(fc.contains("[5:v]overlay=0:0:format=rgb:enable='between(t,2.0000,5.5000)'"));

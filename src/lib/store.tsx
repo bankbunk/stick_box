@@ -142,6 +142,7 @@ function createInitialState(): EditorState {
     previewFontFamily: null,
     timeline: {
       playheadSec: 0,
+      seekNonce: 0,
       inSec: 0,
       durationSec: 3.0,
       speed: 1.0,
@@ -341,6 +342,7 @@ type Action =
   | { type: 'SET_BRUSH'; color?: string; width?: number }
   | { type: 'SET_STAGE_VIEW'; patch: Partial<Pick<EditorState, 'showSafeZone' | 'snapEnabled' | 'canvasZoom'>> }
   | { type: 'SET_PREVIEW_FONT'; fontFamily: string | null }
+  | { type: 'SEEK_PLAYHEAD'; sec: number; explicit: boolean }
   | { type: 'SET_TIMELINE'; patch: Partial<TimelineState>; recordHistory?: boolean }
   | { type: 'SET_DURATION_SEC'; durationSec: number; recordHistory?: boolean }
   | { type: 'SET_EXPORT_CONFIG'; patch: Partial<ExportConfig>; markDirty?: boolean }
@@ -980,6 +982,20 @@ function editorReducer(state: EditorState, action: Action): EditorState {
     case 'SET_PREVIEW_FONT':
       return { ...state, previewFontFamily: action.fontFamily };
 
+    case 'SEEK_PLAYHEAD': {
+      const vid = state.mediaBin.find((a) => a.id === state.activeVideoId) ?? null;
+      const maxSec = getTimelineMaxSec(state.layers, vid, state.timeline.durationSec);
+      const nextSec = clamp(action.sec, 0, Math.max(0, maxSec));
+      return {
+        ...state,
+        timeline: {
+          ...state.timeline,
+          playheadSec: nextSec,
+          seekNonce: action.explicit ? state.timeline.seekNonce + 1 : state.timeline.seekNonce,
+        },
+      };
+    }
+
     case 'SET_TIMELINE': {
       const hist = action.recordHistory ? pushHistory(state, true) : null;
       const merged: TimelineState = { ...state.timeline, ...action.patch };
@@ -1281,6 +1297,7 @@ function editorReducer(state: EditorState, action: Action): EditorState {
         selectedLayerId: hydratedLayers.length > 0 ? hydratedLayers[hydratedLayers.length - 1].id : null,
         timeline: {
           playheadSec: document.timeline.playheadSec,
+          seekNonce: 0,
           inSec: document.timeline.inSec,
           durationSec: document.timeline.durationSec,
           speed: document.timeline.speed,
@@ -1365,7 +1382,7 @@ export interface EditorContextValue {
 
   // Timeline
   setTimeline: (patch: Partial<TimelineState>, recordHistory?: boolean) => void;
-  seekPlayhead: (sec: number) => void;
+  seekPlayhead: (sec: number, explicit?: boolean) => void;
   stepFrame: (deltaFrames: number) => void;
   setInSec: (inSec: number, recordHistory?: boolean) => void;
   setDurationSec: (durationSec: number, recordHistory?: boolean) => void;
@@ -2117,14 +2134,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     dispatch({ type: 'SET_TIMELINE', patch, recordHistory });
   }, []);
 
-  const seekPlayhead = useCallback((sec: number) => {
-    const st = stateRef.current;
-    const vid = st.mediaBin.find((a) => a.id === st.activeVideoId) ?? null;
-    const maxSec = getTimelineMaxSec(st.layers, vid, st.timeline.durationSec);
-    dispatch({
-      type: 'SET_TIMELINE',
-      patch: { playheadSec: clamp(sec, 0, Math.max(0, maxSec)) },
-    });
+  const seekPlayhead = useCallback((sec: number, explicit = true) => {
+    dispatch({ type: 'SEEK_PLAYHEAD', sec, explicit });
   }, []);
 
   const stepFrame = useCallback((deltaFrames: number) => {
@@ -2135,7 +2146,11 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     const next = clamp(st.timeline.playheadSec + deltaFrames / fps, 0, Math.max(0, maxSec));
     dispatch({
       type: 'SET_TIMELINE',
-      patch: { playheadSec: next, isPlaying: false },
+      patch: {
+        playheadSec: next,
+        seekNonce: st.timeline.seekNonce + 1,
+        isPlaying: false,
+      },
     });
   }, []);
 
@@ -2146,7 +2161,11 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     const clamped = clamp(inSec, 0, maxIn);
     dispatch({
       type: 'SET_TIMELINE',
-      patch: { inSec: clamped, playheadSec: clamped },
+      patch: {
+        inSec: clamped,
+        playheadSec: clamped,
+        seekNonce: st.timeline.seekNonce + 1,
+      },
       recordHistory,
     });
   }, []);
