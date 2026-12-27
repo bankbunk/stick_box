@@ -1,0 +1,204 @@
+name: Build & Release Stick Box
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - 'v*'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      create_release:
+        description: 'Publish a GitHub Release?'
+        required: false
+        default: false
+        type: boolean
+      release_tag:
+        description: 'GitHub Release tag (e.g. v0.1.0). Used when create_release is checked.'
+        required: false
+        default: ''
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Portable Windows Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Rust builds
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            src-tauri -> target
+            updater -> target
+
+      - name: Install frontend dependencies & build UI
+        run: |
+          npm ci
+          npm run build
+
+      - name: Run Rust unit tests (app + updater)
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml
+          cargo test --manifest-path updater/Cargo.toml
+
+      - name: Build StickBox.exe (Tauri v2)
+        run: npx -y @tauri-apps/cli@2 build --no-bundle
+
+      - name: Build StickBox-Updater.exe
+        run: cargo build --release --manifest-path updater/Cargo.toml
+
+      - name: Download & extract FFmpeg (win64 GPL shared with libvpx-vp9 + libx264)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          New-Item -ItemType Directory -Force -Path 'stage/StickBox/bin', 'ff_tmp', 'release-assets' | Out-Null
+
+          $primaryUrl = 'https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          $fallbackUrl = 'https://github.com/nekotrix/FFmpeg-Builds-SVT-AV1-Essential/releases/download/latest/ffmpeg-master-latest-win64-gpl-shared.zip'
+          $zipPath = 'ff_tmp/ffmpeg.zip'
+          $metaObj = $null
+
+          try {
+            Write-Host "Querying BtbN/FFmpeg-Builds latest release metadata..."
+            $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/BtbN/FFmpeg-Builds/releases/latest' -Headers @{ Accept = 'application/vnd.github+json'; 'User-Agent' = 'StickBox-CI' }
+            $asset = $rel.assets | Where-Object { $_.name -eq 'ffmpeg-master-latest-win64-gpl-shared.zip' } | Select-Object -First 1
+            if ($asset) {
+              $primaryUrl = $asset.browser_download_url
+              $metaObj = [ordered]@{
+                assetId = $asset.id
+                updatedAt = $asset.updated_at
+                digest = $asset.digest
+                releaseName = $rel.name
+              }
+            }
+          } catch {
+            Write-Warning "Could not query BtbN API metadata ($_); using direct URL."
+          }
+
+          try {
+            Write-Host "Downloading FFmpeg from BtbN..."
+            Invoke-WebRequest -Uri $primaryUrl -OutFile $zipPath -UseBasicParsing
+          } catch {
+            Write-Warning "Primary FFmpeg download failed ($_); falling back to nekotrix..."
+            $metaObj = $null
+            Invoke-WebRequest -Uri $fallbackUrl -OutFile $zipPath -UseBasicParsing
+          }
+
+          Expand-Archive -Path $zipPath -DestinationPath 'ff_tmp/extracted' -Force
+          $binDir = Get-ChildItem -Path 'ff_tmp/extracted' -Directory | Select-Object -First 1 | ForEach-Object { Join-Path $_.FullName 'bin' }
+          if (-not (Test-Path $binDir)) { throw "Extracted FFmpeg archive missing bin/ directory" }
+
+          Get-ChildItem -Path $binDir -File | Where-Object {
+            ($_.Extension -in '.exe', '.dll') -and ($_.Name -ne 'ffplay.exe')
+          } | Copy-Item -Destination 'stage/StickBox/bin' -Force
+
+          if ($metaObj) {
+            $metaObj | ConvertTo-Json | Set-Content -Path 'stage/StickBox/bin/ffmpeg-release.json' -Encoding UTF8
+          }
+
+          Remove-Item -Recurse -Force 'ff_tmp'
+
+      - name: Smoke-test FFmpeg (libvpx-vp9 + libx264 + ffprobe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $ff = 'stage/StickBox/bin/ffmpeg.exe'
+          $fp = 'stage/StickBox/bin/ffprobe.exe'
+          if (-not (Test-Path $ff)) { throw 'ffmpeg.exe missing' }
+          if (-not (Test-Path $fp)) { throw 'ffprobe.exe missing' }
+          $ver = (& $ff -version | Select-Object -First 2) -join "`n"
+          Write-Host $ver
+          $encoders = (& $ff -hide_banner -encoders) -join "`n"
+          if ($encoders -notmatch '\blibvpx-vp9\b') {
+            throw 'libvpx-vp9 encoder not found in bundled ffmpeg.exe'
+          }
+          if ($encoders -notmatch '\blibx264\b') {
+            throw 'libx264 encoder not found in bundled ffmpeg.exe'
+          }
+          & $fp -version | Select-Object -First 1
+          Write-Host 'FFmpeg (libvpx-vp9 + libx264) & ffprobe smoke test PASSED.'
+
+      - name: Package portable & update archives
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $pkgVer = (Get-Content 'package.json' -Raw | ConvertFrom-Json).version
+          $releaseTag = ''
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $releaseTag = $env:GITHUB_REF_NAME
+          } elseif (('${{ inputs.create_release }}' -eq 'true') -and (-not [string]::IsNullOrWhiteSpace('${{ inputs.release_tag }}'))) {
+            $releaseTag = '${{ inputs.release_tag }}'
+          }
+          $ver = if ($releaseTag) { $releaseTag.TrimStart('v') } else { $pkgVer }
+          $fileTag = if ($releaseTag) { $releaseTag } else { "v$ver" }
+
+          Copy-Item 'src-tauri/target/release/StickBox.exe' 'stage/StickBox/StickBox.exe' -Force
+          Copy-Item 'updater/target/release/StickBox-Updater.exe' 'stage/StickBox/StickBox-Updater.exe' -Force
+          Set-Content -Path 'stage/StickBox/version.txt' -Value $ver -NoNewline
+
+          $portableZip = "release-assets/StickBox-$fileTag-win64-portable.zip"
+          $updateZip = 'release-assets/StickBox-update-win64.zip'
+
+          Compress-Archive -Path 'stage/StickBox' -DestinationPath $portableZip -CompressionLevel Optimal -Force
+
+          New-Item -ItemType Directory -Force -Path 'stage_update' | Out-Null
+          Copy-Item 'stage/StickBox/StickBox.exe' 'stage_update/StickBox.exe' -Force
+          Copy-Item 'stage/StickBox/StickBox-Updater.exe' 'stage_update/StickBox-Updater.exe' -Force
+          Copy-Item 'stage/StickBox/version.txt' 'stage_update/version.txt' -Force
+          Compress-Archive -Path 'stage_update/*' -DestinationPath $updateZip -CompressionLevel Optimal -Force
+
+          $hashes = @()
+          foreach ($f in @($portableZip, $updateZip)) {
+            $h = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            $hashes += "$h  $name"
+          }
+          Set-Content -Path 'release-assets/SHA256SUMS.txt' -Value ($hashes -join "`n")
+
+          Get-ChildItem 'release-assets' | Format-Table Name, @{N='MB';E={[math]::Round($_.Length/1MB,2)}} -AutoSize
+          Get-Content 'release-assets/SHA256SUMS.txt'
+
+          "RELEASE_TAG=$releaseTag" >> $env:GITHUB_ENV
+          "VERSION=$ver" >> $env:GITHUB_ENV
+
+      - name: Upload portable Windows build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: StickBox-portable-win64
+          path: release-assets/*
+
+      - name: Publish GitHub Release
+        if: env.RELEASE_TAG != ''
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.RELEASE_TAG }}
+          name: Stick Box ${{ env.RELEASE_TAG }}
+          generate_release_notes: true
+          body: |
+            ### Portable Windows Release (x64)
+
+            - **`StickBox-${{ env.RELEASE_TAG }}-win64-portable.zip`** — Complete ready-to-run portable package including `StickBox.exe`, `StickBox-Updater.exe`, and bundled **FFmpeg (`libvpx-vp9` + `libx264`)** in `./bin/`. Unzip anywhere and run `StickBox.exe`.
+            - **`StickBox-update-win64.zip`** — Lightweight app-only archive used automatically by the in-app updater and `StickBox-Updater.exe` (preserves your `settings.json`, `projects/`, `cache/`, and `./bin/`).
+            - **`SHA256SUMS.txt`** — SHA-256 checksums verified automatically before updating.
+          files: |
+            release-assets/StickBox-*-win64-portable.zip
+            release-assets/StickBox-update-win64.zip
+            release-assets/SHA256SUMS.txt

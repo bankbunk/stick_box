@@ -1,0 +1,33 @@
+# Legacy archive
+_archive_python/
+
+# Dependencies & build output
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Rust / Cargo
+target/
+src-tauri/target/
+updater/target/
+
+# Local portable runtime & user files
+bin/
+bin_new/
+bin_old/
+cache/
+projects/
+settings.json
+version.txt
+_update_staging/
+_ffmpeg_staging/
+*.log
+*.tmp
+*.old
+
+# Secrets & OS junk
+.env
+.env.*
+.DS_Store
+Thumbs.db
+desktop.ini
