@@ -9,7 +9,6 @@ import {
 } from 'lucide-react';
 import { formatDurationShort } from '../lib/format';
 import { useEditor } from '../lib/store';
-import type { MediaAsset } from '../types';
 
 export function MediaBin() {
   const {
@@ -20,11 +19,6 @@ export function MediaBin() {
     clearVideoLayer,
     removeAsset,
   } = useEditor();
-
-  const handleDragStart = (e: React.DragEvent, asset: MediaAsset) => {
-    e.dataTransfer.setData('application/x-stickbox-asset-id', asset.id);
-    e.dataTransfer.effectAllowed = 'copy';
-  };
 
   return (
     <section className="media-bin" aria-label="Media Bin">
@@ -78,13 +72,16 @@ export function MediaBin() {
           state.mediaBin.map((asset) => {
             const isActiveVideo = asset.kind === 'video' && state.activeVideoId === asset.id;
             const isBuilding = asset.kind === 'video' && asset.proxyStatus === 'building';
+            // H7: NEVER feed video .mp4/.mkv srcUrl into <img>; only render video thumbUrl when available.
+            const imgThumbSrc =
+              asset.kind === 'video'
+                ? asset.thumbUrl || null
+                : asset.thumbUrl || asset.srcUrl || null;
 
             return (
               <div
                 key={asset.id}
                 className={`media-card${isActiveVideo ? ' active' : ''}`}
-                draggable
-                onDragStart={(e) => handleDragStart(e, asset)}
                 onDoubleClick={() => {
                   if (asset.kind === 'video') activateVideoAsset(asset.id);
                   else addImageLayerFromAsset(asset);
@@ -94,9 +91,9 @@ export function MediaBin() {
                   className={`media-thumb${asset.kind === 'image' ? ' checker-bg' : ''}`}
                   style={asset.kind === 'video' ? { background: '#222' } : undefined}
                 >
-                  {asset.thumbUrl || asset.srcUrl ? (
+                  {imgThumbSrc ? (
                     <img
-                      src={asset.thumbUrl || asset.srcUrl || ''}
+                      src={imgThumbSrc}
                       alt=""
                       loading="lazy"
                     />

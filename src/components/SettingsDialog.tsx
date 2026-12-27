@@ -129,9 +129,10 @@ export function SettingsDialog({ open, tab, onTabChange, onClose }: SettingsDial
 
   const handleUpdateFfmpeg = async () => {
     setCheckingFfmpeg(true);
-    setFfmpegMsg('Downloading & installing FFmpeg…');
+    const force = !ffmpegInfo?.updateAvailable;
+    setFfmpegMsg(force ? 'Downloading & repairing FFmpeg…' : 'Downloading & updating FFmpeg…');
     try {
-      const res = await bridge.updateFfmpeg(false);
+      const res = await bridge.updateFfmpeg(force);
       setFfmpegMsg(res.message);
       await refreshBootstrap();
       pushToast(res.message, 'ok');

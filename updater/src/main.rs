@@ -77,6 +77,7 @@ fn main() {
 
     let update_ffmpeg_only = args.iter().any(|a| a == "--ffmpeg");
     let force = args.iter().any(|a| a == "--force");
+    let skip_verify = args.iter().any(|a| a == "--skip-verify");
 
     println!();
     println!("  =========================================");
@@ -86,9 +87,9 @@ fn main() {
     println!();
 
     let result = if update_ffmpeg_only {
-        run_ffmpeg_update(&exe_dir, force)
+        run_ffmpeg_update(&exe_dir, force, skip_verify)
     } else {
-        run_interactive_app_update(&exe_dir, force)
+        run_interactive_app_update(&exe_dir, force, skip_verify)
     };
 
     match result {
@@ -168,7 +169,8 @@ fn apply_staged_update(
 
     let staged_ver = staging.join("version.txt");
     if staged_ver.is_file() {
-        let _ = fs::copy(&staged_ver, exe_dir.join("version.txt"));
+        fs::copy(&staged_ver, exe_dir.join("version.txt"))
+            .map_err(|e| format!("Failed updating version.txt: {e}"))?;
     }
 
     // Stage updated updater binary for StickBox.exe to swap safely on next startup
@@ -185,7 +187,7 @@ fn apply_staged_update(
     Ok(())
 }
 
-fn run_interactive_app_update(exe_dir: &Path, force: bool) -> Result<bool, String> {
+fn run_interactive_app_update(exe_dir: &Path, force: bool, skip_verify: bool) -> Result<bool, String> {
     let local_ver = read_local_version(exe_dir);
     println!("  Installed version : v{local_ver}");
     print!("  Checking GitHub Releases ({GITHUB_REPO})... ");
@@ -250,25 +252,39 @@ fn run_interactive_app_update(exe_dir: &Path, force: bool) -> Result<bool, Strin
     );
     download_with_bar(&client, &asset.browser_download_url, &zip_path, asset.size)?;
 
-    if let Some(cs_asset) = checksums {
+    let expected_sha256: Option<String> = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+        .map(|s| s.to_string())
+        .or_else(|| {
+            let cs_asset = checksums?;
+            let cs_text = client
+                .get(&cs_asset.browser_download_url)
+                .send()
+                .ok()?
+                .text()
+                .ok()?;
+            find_checksum(&cs_text, UPDATE_ZIP_NAME)
+        });
+
+    if let Some(expected) = expected_sha256 {
         print!("  Verifying SHA-256 checksum... ");
         let _ = io::stdout().flush();
-        let cs_text = client
-            .get(&cs_asset.browser_download_url)
-            .send()
-            .map_err(|e| format!("Failed downloading {}: {e}", cs_asset.name))?
-            .text()
-            .map_err(|e| format!("Failed reading {}: {e}", cs_asset.name))?;
-        if let Some(expected) = find_checksum(&cs_text, UPDATE_ZIP_NAME) {
-            let actual = sha256_file(&zip_path)?;
-            if !actual.eq_ignore_ascii_case(&expected) {
-                let _ = fs::remove_dir_all(&staging);
-                return Err("SHA-256 mismatch! Update aborted.".into());
-            }
-            println!("VERIFIED");
-        } else {
-            println!("skipped (no entry)");
+        let actual = sha256_file(&zip_path)?;
+        if !actual.eq_ignore_ascii_case(&expected) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err("SHA-256 mismatch! Update aborted.".into());
         }
+        println!("VERIFIED");
+    } else if !skip_verify {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(
+            "Release is missing a SHA-256 checksum. Aborted for safety (pass --skip-verify to override)."
+                .into(),
+        );
+    } else {
+        println!("  [!] SHA-256 verification skipped (--skip-verify).");
     }
 
     print!("  Extracting and applying in-place... ");
@@ -300,7 +316,7 @@ fn run_interactive_app_update(exe_dir: &Path, force: bool) -> Result<bool, Strin
     Ok(true)
 }
 
-fn run_ffmpeg_update(exe_dir: &Path, force: bool) -> Result<bool, String> {
+fn run_ffmpeg_update(exe_dir: &Path, force: bool, skip_verify: bool) -> Result<bool, String> {
     print!("  Checking latest Windows FFmpeg ({FFMPEG_REPO})... ");
     let _ = io::stdout().flush();
 
@@ -333,13 +349,14 @@ fn run_ffmpeg_update(exe_dir: &Path, force: bool) -> Result<bool, String> {
     if !force && bin_live.join("ffmpeg.exe").is_file() {
         if let Ok(raw) = fs::read_to_string(&meta_path) {
             if let Ok(meta) = serde_json::from_str::<InstalledFfmpegMeta>(&raw) {
-                let same_digest = match (&meta.digest, &asset.digest) {
-                    (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
-                    _ => false,
+                let up_to_date = if let (Some(a), Some(b)) = (&meta.digest, &asset.digest) {
+                    a.eq_ignore_ascii_case(b)
+                } else if let Some(loc_id) = meta.asset_id {
+                    asset.id > 0 && loc_id == asset.id
+                } else {
+                    false
                 };
-                let same_id =
-                    meta.asset_id.is_some() && meta.asset_id == Some(asset.id) && asset.id > 0;
-                if same_digest || same_id {
+                if up_to_date {
                     println!();
                     println!("  [OK] FFmpeg is already up to date (build {build_date}).");
                     println!("       Location: {}", bin_live.display());
@@ -364,17 +381,22 @@ fn run_ffmpeg_update(exe_dir: &Path, force: bool) -> Result<bool, String> {
         return Err(e);
     }
 
-    if let Some(raw_digest) = &asset.digest {
-        if let Some(expected_hex) = raw_digest.strip_prefix("sha256:") {
-            print!("  Verifying SHA-256 checksum... ");
-            let _ = io::stdout().flush();
-            let actual = sha256_file(&zip_path)?;
-            if !actual.eq_ignore_ascii_case(expected_hex) {
-                let _ = fs::remove_dir_all(&staging);
-                return Err("SHA-256 mismatch on downloaded FFmpeg zip.".into());
-            }
-            println!("VERIFIED");
+    if let Some(expected_hex) = asset
+        .digest
+        .as_deref()
+        .and_then(|d| d.strip_prefix("sha256:"))
+    {
+        print!("  Verifying SHA-256 checksum... ");
+        let _ = io::stdout().flush();
+        let actual = sha256_file(&zip_path)?;
+        if !actual.eq_ignore_ascii_case(expected_hex) {
+            let _ = fs::remove_dir_all(&staging);
+            return Err("SHA-256 mismatch on downloaded FFmpeg zip.".into());
         }
+        println!("VERIFIED");
+    } else if !skip_verify {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("FFmpeg asset is missing a SHA-256 digest (pass --skip-verify to override).".into());
     }
 
     print!("  Extracting ffmpeg, ffprobe & DLLs... ");
@@ -388,6 +410,21 @@ fn run_ffmpeg_update(exe_dir: &Path, force: bool) -> Result<bool, String> {
         return Err(e);
     }
     let _ = fs::remove_dir_all(&staging);
+
+    // M7: Smoke-test libvpx-vp9 + libx264 before swapping ./bin/
+    let test_ff = bin_new.join("ffmpeg.exe");
+    let enc_out = Command::new(&test_ff)
+        .args(["-hide_banner", "-encoders"])
+        .output()
+        .map_err(|e| {
+            let _ = fs::remove_dir_all(&bin_new);
+            format!("Failed smoke-testing ffmpeg.exe: {e}")
+        })?;
+    let enc_txt = String::from_utf8_lossy(&enc_out.stdout);
+    if !enc_out.status.success() || !enc_txt.contains("libvpx-vp9") || !enc_txt.contains("libx264") {
+        let _ = fs::remove_dir_all(&bin_new);
+        return Err("Downloaded FFmpeg build failed libvpx-vp9 / libx264 verification.".into());
+    }
 
     let meta = InstalledFfmpegMeta {
         asset_id: if asset.id > 0 { Some(asset.id) } else { None },

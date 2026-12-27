@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
@@ -19,10 +19,11 @@ use crate::models::{
     ExportStickerRequest, ExportVideoSpec, MediaKind, OutputDestination, AIM_BYTES,
     SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, TELEGRAM_MAX_BYTES,
 };
-use crate::win_native::desktop_dir;
+use crate::win_native::{desktop_dir, JobGuard};
 
 pub const FPS_LADDER: [u32; 6] = [30, 24, 20, 15, 12, 10];
 const MAX_PASS2_RETRIES: u32 = 4;
+const MIN_BITRATE_KBPS: u32 = 12;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum SolverDecision {
@@ -50,9 +51,9 @@ pub fn solve_next_bitrate(
     fps: u32,
     bounds: &mut BitrateBounds,
 ) -> SolverDecision {
-    let aim_bytes = ((cap_bytes as f64 + sweet_min_bytes as f64) * 0.52)
-        .min(cap_bytes.saturating_sub(2_000) as f64)
-        .max(sweet_min_bytes as f64);
+    // H6: Interpolate midpoint strictly inside [sweet_min, cap] (~257.9 KiB for 248..255.4 KiB)
+    let aim_bytes = sweet_min_bytes as f64
+        + (cap_bytes.saturating_sub(sweet_min_bytes) as f64) * 0.52;
 
     if size_bytes >= sweet_min_bytes && size_bytes <= cap_bytes {
         bounds.best_valid_kbps = Some(cur_kbps);
@@ -87,13 +88,12 @@ pub fn solve_next_bitrate(
             if hi <= cur_kbps + 4 {
                 return SolverDecision::Accept;
             }
-            // Bisect between valid lower and overshoot upper
             ((cur_kbps as f64 + hi as f64) * 0.5).round()
         } else {
             let ratio = (aim_bytes / size_bytes.max(1) as f64).clamp(1.05, 1.65);
             (cur_kbps as f64 * ratio).round()
         };
-        let next_kbps = (next_f as u32).clamp(32, 6000);
+        let next_kbps = (next_f as u32).clamp(MIN_BITRATE_KBPS, 6000);
         if next_kbps <= cur_kbps + 2 {
             return SolverDecision::Accept;
         }
@@ -109,7 +109,7 @@ pub fn solve_next_bitrate(
         bounds.prev_kbps = Some(cur_kbps);
         bounds.prev_bytes = Some(size_bytes);
 
-        let min_quality_floor = ((fps as f64) * 4.5).max(32.0) as u32;
+        let min_quality_floor = ((fps as f64) * 4.0).max(MIN_BITRATE_KBPS as f64) as u32;
         let next_f = if let Some(lo) = bounds.best_valid_kbps {
             if cur_kbps <= lo + 4 {
                 return SolverDecision::Accept;
@@ -120,13 +120,19 @@ pub fn solve_next_bitrate(
             (cur_kbps as f64 * ratio).floor()
         };
 
-        let next_kbps = (next_f as u32).max(24);
+        let mut next_kbps = (next_f as u32).max(MIN_BITRATE_KBPS);
         if next_kbps < min_quality_floor && fps > 10 {
             return SolverDecision::EscalateFps;
         }
         if next_kbps >= cur_kbps {
-            return SolverDecision::Retry {
-                next_kbps: cur_kbps.saturating_sub(8).max(24),
+            next_kbps = cur_kbps.saturating_sub(4).max(MIN_BITRATE_KBPS);
+        }
+        // H6: Prevent duplicate retry dead-loop at floor
+        if next_kbps == cur_kbps {
+            return if fps > 10 {
+                SolverDecision::EscalateFps
+            } else {
+                SolverDecision::Accept
             };
         }
         SolverDecision::Retry { next_kbps }
@@ -137,7 +143,7 @@ pub fn initial_bitrate_kbps(duration_sec: f64, has_alpha: bool, target_max_bytes
     let aim = (target_max_bytes as f64).min(AIM_BYTES as f64);
     let overhead = if has_alpha { 0.88 } else { 0.94 };
     let kbps = ((aim * 8.0) / 1000.0 / duration_sec.max(0.25)) * overhead;
-    (kbps.round() as u32).clamp(36, 4000)
+    (kbps.round() as u32).clamp(MIN_BITRATE_KBPS, 4000)
 }
 
 pub fn choose_initial_fps(duration_sec: f64, has_alpha: bool, target_max_bytes: u64) -> u32 {
@@ -217,83 +223,172 @@ pub fn generate_mask_png(kind: &str, radius_px: f32, out_path: &Path) -> Result<
     Ok(())
 }
 
-/// Decode EBML VINT data size starting at `bytes[pos]`. Returns `(value, bytes_consumed)`.
-fn read_ebml_vint_size(bytes: &[u8], pos: usize) -> Option<(u64, usize)> {
+/// Read an EBML Element ID (1..4 bytes, preserving the leading marker bit per Matroska spec).
+fn read_ebml_id(bytes: &[u8], pos: usize) -> Option<(u32, usize)> {
     let first = *bytes.get(pos)?;
     if first == 0 {
         return None;
     }
-    let leading_zeros = first.leading_zeros() as usize;
-    let len = leading_zeros + 1;
+    let len = (first.leading_zeros() as usize) + 1;
+    if len > 4 || pos + len > bytes.len() {
+        return None;
+    }
+    let mut id = 0u32;
+    for &b in &bytes[pos..pos + len] {
+        id = (id << 8) | (b as u32);
+    }
+    Some((id, len))
+}
+
+/// Decode EBML VINT data size starting at `bytes[pos]`.
+/// Returns `(Some(size), len)` for known sizes or `(None, len)` for EBML unknown/all-ones sizes.
+fn read_ebml_vint_size(bytes: &[u8], pos: usize) -> Option<(Option<u64>, usize)> {
+    let first = *bytes.get(pos)?;
+    if first == 0 {
+        return None;
+    }
+    let len = (first.leading_zeros() as usize) + 1;
     if pos + len > bytes.len() || len > 8 {
         return None;
     }
     let mask = if len == 8 { 0u8 } else { (1u8 << (8 - len)) - 1 };
     let mut val = (first & mask) as u64;
-    for b in &bytes[pos + 1..pos + len] {
-        val = (val << 8) | (*b as u64);
+    for &b in &bytes[pos + 1..pos + len] {
+        val = (val << 8) | (b as u64);
     }
-    Some((val, len))
+    let unknown_sentinel = (1u64 << (7 * len)) - 1;
+    if val == unknown_sentinel {
+        Some((None, len))
+    } else {
+        Some((Some(val), len))
+    }
 }
 
-/// Patch Matroska Segment Info `Duration` (`0x44 0x89`, float64 `0x88` or float32 `0x84`) in-place,
-/// respecting `TimecodeScale` (`0x2A 0xD7 0xB1`).
+/// C2: Spec-compliant EBML TLV traversal to patch Matroska Segment Info `Duration` (`0x4489`,
+/// float64 or float32) while skipping `SeekHead`/`Void` and respecting `TimecodeScale` (`0x2AD7B1`).
 pub fn patch_webm_duration_bytes(bytes: &mut [u8], target_ms: f64) -> Result<f64, String> {
-    let scan_limit = bytes.len().min(16_384);
-    let info_pos = bytes[..scan_limit]
-        .windows(4)
-        .position(|w| w == [0x15, 0x49, 0xA9, 0x66])
-        .ok_or_else(|| "Matroska Segment Info (0x1549A966) not found".to_string())?;
+    const ID_EBML: u32 = 0x1A45_DFA3;
+    const ID_SEGMENT: u32 = 0x1853_8067;
+    const ID_INFO: u32 = 0x1549_A966;
+    const ID_CLUSTER: u32 = 0x1F43_B675;
+    const ID_TIMECODE_SCALE: u32 = 0x2A_D7B1;
+    const ID_DURATION: u32 = 0x4489;
 
-    let (info_size, vint_len) = read_ebml_vint_size(bytes, info_pos + 4)
-        .ok_or_else(|| "Invalid Segment Info VINT size".to_string())?;
-    let payload_start = info_pos + 4 + vint_len;
-    let payload_end = (payload_start + info_size as usize).min(bytes.len());
+    let mut pos: usize = 0;
 
-    // First read TimecodeScale (0x2A 0xD7 0xB1), default 1_000_000 ns (1 ms)
-    let mut timecode_scale_ns: u64 = 1_000_000;
-    let mut i = payload_start;
-    while i + 4 < payload_end {
-        if bytes[i] == 0x2A && bytes[i + 1] == 0xD7 && bytes[i + 2] == 0xB1 {
-            if let Some((sz, vlen)) = read_ebml_vint_size(bytes, i + 3) {
-                let dstart = i + 3 + vlen;
-                let dend = dstart + sz as usize;
-                if sz >= 1 && sz <= 8 && dend <= payload_end {
-                    let mut val = 0u64;
-                    for &b in &bytes[dstart..dend] {
-                        val = (val << 8) | (b as u64);
-                    }
-                    if val > 0 {
-                        timecode_scale_ns = val;
-                    }
-                }
-            }
+    // 1. Parse top-level elements (EBML Header -> Segment)
+    let mut seg_payload: Option<(usize, usize)> = None;
+    while pos < bytes.len() {
+        let Some((id, id_len)) = read_ebml_id(bytes, pos) else {
+            break;
+        };
+        let Some((size_opt, sz_len)) = read_ebml_vint_size(bytes, pos + id_len) else {
+            break;
+        };
+        let payload_start = pos + id_len + sz_len;
+        let payload_end = match size_opt {
+            Some(sz) => (payload_start.saturating_add(sz as usize)).min(bytes.len()),
+            None => bytes.len(),
+        };
+
+        if id == ID_SEGMENT {
+            seg_payload = Some((payload_start, payload_end));
             break;
         }
-        i += 1;
+        if id == ID_EBML || size_opt.is_some() {
+            if payload_end <= pos {
+                break;
+            }
+            pos = payload_end;
+        } else {
+            break;
+        }
     }
+
+    let (seg_start, seg_end) =
+        seg_payload.ok_or_else(|| "Matroska Segment (0x18538067) not found".to_string())?;
+
+    // 2. Traverse Segment top-level children (skipping SeekHead, Void, Tracks, etc.) to find real Segment Info
+    let mut info_payload: Option<(usize, usize)> = None;
+    let mut cur = seg_start;
+    while cur < seg_end {
+        let Some((id, id_len)) = read_ebml_id(bytes, cur) else {
+            break;
+        };
+        let Some((size_opt, sz_len)) = read_ebml_vint_size(bytes, cur + id_len) else {
+            break;
+        };
+        let p_start = cur + id_len + sz_len;
+        let p_end = match size_opt {
+            Some(sz) => (p_start.saturating_add(sz as usize)).min(seg_end),
+            None => seg_end,
+        };
+
+        if id == ID_INFO {
+            info_payload = Some((p_start, p_end));
+            break;
+        }
+        if id == ID_CLUSTER {
+            break;
+        }
+        if p_end <= cur {
+            break;
+        }
+        cur = p_end;
+    }
+
+    let (info_start, info_end) =
+        info_payload.ok_or_else(|| "Matroska Segment Info (0x1549A966) not found".to_string())?;
+
+    // 3. Traverse Segment Info children cleanly by TLV to read TimecodeScale & locate Duration
+    let mut timecode_scale_ns: u64 = 1_000_000;
+    let mut duration_loc: Option<(usize, usize)> = None;
+
+    let mut icur = info_start;
+    while icur < info_end {
+        let Some((id, id_len)) = read_ebml_id(bytes, icur) else {
+            break;
+        };
+        let Some((size_opt, sz_len)) = read_ebml_vint_size(bytes, icur + id_len) else {
+            break;
+        };
+        let Some(sz) = size_opt else {
+            break;
+        };
+        let d_start = icur + id_len + sz_len;
+        let d_end = d_start.saturating_add(sz as usize);
+        if d_end > info_end {
+            break;
+        }
+
+        if id == ID_TIMECODE_SCALE && (1..=8).contains(&sz) {
+            let mut val = 0u64;
+            for &b in &bytes[d_start..d_end] {
+                val = (val << 8) | (b as u64);
+            }
+            if val > 0 {
+                timecode_scale_ns = val;
+            }
+        } else if id == ID_DURATION && (sz == 8 || sz == 4) {
+            duration_loc = Some((d_start, sz as usize));
+        }
+
+        if d_end <= icur {
+            break;
+        }
+        icur = d_end;
+    }
+
+    let (dur_offset, dur_len) = duration_loc
+        .ok_or_else(|| "Matroska Duration element (0x4489) not found inside Segment Info".to_string())?;
 
     let ticks = target_ms * 1_000_000.0 / (timecode_scale_ns as f64);
-
-    // Locate Duration (0x44 0x89) inside Segment Info bounds
-    let mut j = payload_start;
-    while j + 3 < payload_end {
-        if bytes[j] == 0x44 && bytes[j + 1] == 0x89 {
-            let sz_tag = bytes[j + 2];
-            if sz_tag == 0x88 && j + 11 <= payload_end {
-                let encoded = (ticks as f64).to_be_bytes();
-                bytes[j + 3..j + 11].copy_from_slice(&encoded);
-                return Ok(target_ms);
-            } else if sz_tag == 0x84 && j + 7 <= payload_end {
-                let encoded = (ticks as f32).to_be_bytes();
-                bytes[j + 3..j + 7].copy_from_slice(&encoded);
-                return Ok(target_ms);
-            }
-        }
-        j += 1;
+    if dur_len == 8 {
+        bytes[dur_offset..dur_offset + 8].copy_from_slice(&(ticks as f64).to_be_bytes());
+    } else {
+        bytes[dur_offset..dur_offset + 4].copy_from_slice(&(ticks as f32).to_be_bytes());
     }
-
-    Err("Matroska Duration element (0x44 0x89) not found inside Segment Info".to_string())
+    Ok(target_ms)
 }
 
 pub fn patch_webm_duration_ms(webm_path: &Path, target_ms: f64) -> Result<f64, String> {
@@ -331,7 +426,7 @@ pub fn export_needs_alpha(
         return false;
     }
     let Some(ref v) = req.video else {
-        return true; // Zero-video transparent canvas
+        return true;
     };
     if video_has_alpha
         || !v.mask_kind.eq_ignore_ascii_case("none")
@@ -344,7 +439,6 @@ pub fn export_needs_alpha(
         let base_scale = (512.0 / w.max(1) as f64).max(512.0 / h.max(1) as f64);
         let eff_w = w as f64 * base_scale * v.zoom.max(0.05);
         let eff_h = h as f64 * base_scale * v.zoom.max(0.05);
-        // Video centered at (256 + pan_x, 256 + pan_y)
         let left = 256.0 + v.pan_x - eff_w * 0.5;
         let right = 256.0 + v.pan_x + eff_w * 0.5;
         let top = 256.0 + v.pan_y - eff_h * 0.5;
@@ -356,12 +450,16 @@ pub fn export_needs_alpha(
     false
 }
 
-/// Build deterministic FFmpeg `filter_complex` string for both video+overlay and zero-video stickers.
-/// Input ordering:
-/// - If video present: `[0:v]` is video; optional `[1:v]` is mask PNG; subsequent inputs are overlay PNGs.
-/// - If zero-video: inputs `[0:v]..` are overlay PNGs.
+/// Build deterministic FFmpeg `filter_complex` string for video+underlays+overlays and zero-video stickers.
+/// - C3: applies `setsar=1` after scaling.
+/// - C4: multiplies `[vid_raw]` existing alpha with `[vmask]` (`alphaextract` + `blend=all_mode=multiply` + `alphamerge`).
+/// - C5: only applies `hqdn3d` when `denoise && !has_alpha`.
+/// - C6: composites `[bg] -> underlays (behind_video==true) -> [vid_ready] -> overlays (behind_video==false)`.
+/// - L1: puts `fps={fps}` right after `setpts`, pads tightly (or skips pad when video covers 512x512),
+///       and composites PNG overlays in crisp `rgba` space before converting once to `yuv420p`/`yuva420p`.
 pub fn build_filter_complex(
     req: &ExportStickerRequest,
+    effective_dur: f64,
     video_dims: Option<(u32, u32)>,
     has_mask: bool,
     overlay_count: usize,
@@ -369,7 +467,7 @@ pub fn build_filter_complex(
     has_alpha: bool,
     denoise: bool,
 ) -> String {
-    let dur = req.duration_sec.max(0.1);
+    let dur = effective_dur.max(0.1);
     let out_pix = if has_alpha { "yuva420p" } else { "yuv420p" };
     let algo = sanitize_scale_algo(&req.encoding.scaling_algo);
 
@@ -381,11 +479,45 @@ pub fn build_filter_complex(
 
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!(
-        "color=c={bg_color}:s=512x512:r={fps}:d={dur:.4},format=yuva420p[bg]"
+        "color=c={bg_color}:s=512x512:r={fps}:d={dur:.4},format=rgba[bg]"
     ));
 
     let mut cur_label = "bg".to_string();
-    let mut next_input_idx: usize = 0;
+    let overlay_base_idx: usize = if req.video.is_some() {
+        if has_mask { 2 } else { 1 }
+    } else {
+        0
+    };
+
+    let mut underlays: Vec<usize> = Vec::new();
+    let mut front_overlays: Vec<usize> = Vec::new();
+    for i in 0..overlay_count {
+        if req.overlays[i].behind_video && req.video.is_some() {
+            underlays.push(i);
+        } else {
+            front_overlays.push(i);
+        }
+    }
+
+    // C6: Composite layers positioned behind the video layer first
+    for &ov_i in &underlays {
+        let inp_idx = overlay_base_idx + ov_i;
+        let ov = &req.overlays[ov_i];
+        let next_label = format!("stage_ul_{ov_i}");
+        let full_span = ov.start_sec <= 0.01 && ov.end_sec >= dur - 0.01;
+        if full_span {
+            parts.push(format!(
+                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb[{next_label}]"
+            ));
+        } else {
+            let s = ov.start_sec.max(0.0);
+            let e = ov.end_sec.min(dur).max(s);
+            parts.push(format!(
+                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb:enable='between(t,{s:.4},{e:.4})'[{next_label}]"
+            ));
+        }
+        cur_label = next_label;
+    }
 
     if let Some(ref v) = req.video {
         let (orig_w, orig_h) = video_dims.unwrap_or((512, 512));
@@ -394,7 +526,6 @@ pub fn build_filter_complex(
         let base_scale = (512.0 / orig_w.max(1) as f64).max(512.0 / orig_h.max(1) as f64);
         let mut sw = ((orig_w as f64 * base_scale * zoom).round() as i32).max(2);
         let mut sh = ((orig_h as f64 * base_scale * zoom).round() as i32).max(2);
-        // Ensure even dimensions for clean YUV chroma scaling
         if sw % 2 != 0 {
             sw += 1;
         }
@@ -402,8 +533,9 @@ pub fn build_filter_complex(
             sh += 1;
         }
 
+        // L1: Downsample FPS right after setpts so scale/rotate/pad/crop process only kept frames!
         let mut vchain = format!(
-            "[0:v]setpts=(PTS-STARTPTS)/{speed:.6},scale={sw}:{sh}:flags={algo}"
+            "[0:v]setpts=(PTS-STARTPTS)/{speed:.6},fps={fps},scale={sw}:{sh}:flags={algo},setsar=1"
         );
         if v.flip_h {
             vchain.push_str(",hflip");
@@ -411,40 +543,67 @@ pub fn build_filter_complex(
         if v.flip_v {
             vchain.push_str(",vflip");
         }
-        vchain.push_str(",format=yuva420p");
+        // C5: Only apply hqdn3d when !has_alpha (before RGBA conversion) so alpha is never stripped
+        if denoise && !has_alpha {
+            vchain.push_str(",hqdn3d=1.5:1.5:4:4");
+        }
+        vchain.push_str(",format=rgba");
 
-        if v.rotation_deg.abs() > 0.01 {
+        let has_rot = v.rotation_deg.abs() > 0.01;
+        if has_rot {
             let rad = v.rotation_deg.to_radians();
             vchain.push_str(&format!(
                 ",rotate={rad:.6}:c=0x00000000:ow=rotw({rad:.6}):oh=roth({rad:.6})"
             ));
         }
 
-        // Pad generously around video centered at (ow/2, oh/2), then crop exact 512x512 window shifted by (-pan_x, -pan_y)
-        let pad_margin = 1024;
+        // L1: Tight pad only by the exact margin needed (skip pad entirely when unrotated video covers 512x512!)
+        let covers_unrotated = !has_rot && {
+            let left = 256.0 + v.pan_x - (sw as f64) * 0.5;
+            let right = 256.0 + v.pan_x + (sw as f64) * 0.5;
+            let top = 256.0 + v.pan_y - (sh as f64) * 0.5;
+            let bottom = 256.0 + v.pan_y + (sh as f64) * 0.5;
+            left <= 0.0 && top <= 0.0 && right >= 512.0 && bottom >= 512.0
+        };
+
         let cx_expr = format!("clip((iw-512)/2-({:.2}),0,iw-512)", v.pan_x);
         let cy_expr = format!("clip((ih-512)/2-({:.2}),0,ih-512)", v.pan_y);
-        vchain.push_str(&format!(
-            ",pad=max(iw\\,512)+{p2}:max(ih\\,512)+{p2}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,crop=512:512:'{cx_expr}':'{cy_expr}'",
-            p2 = pad_margin * 2
-        ));
+
+        if covers_unrotated {
+            vchain.push_str(&format!(",crop=512:512:'{cx_expr}':'{cy_expr}'"));
+        } else {
+            let need_x = if has_rot {
+                (v.pan_x.abs().ceil() as i32) + 288
+            } else {
+                ((v.pan_x.abs().ceil() as i32) + 256 - (sw / 2)).max(0) + 16
+            };
+            let need_y = if has_rot {
+                (v.pan_y.abs().ceil() as i32) + 288
+            } else {
+                ((v.pan_y.abs().ceil() as i32) + 256 - (sh / 2)).max(0) + 16
+            };
+            let pad_w_add = ((need_x * 2) + 1) & !1;
+            let pad_h_add = ((need_y * 2) + 1) & !1;
+            vchain.push_str(&format!(
+                ",pad=max(iw\\,512)+{pad_w_add}:max(ih\\,512)+{pad_h_add}:(ow-iw)/2:(oh-ih)/2:color=0x00000000,crop=512:512:'{cx_expr}':'{cy_expr}'"
+            ));
+        }
 
         if v.opacity < 0.999 {
             let op = v.opacity.clamp(0.0, 1.0);
             vchain.push_str(&format!(",colorchannelmixer=aa={op:.4}"));
         }
-        if denoise {
-            vchain.push_str(",hqdn3d=1.5:1.5:4:4");
-        }
-        vchain.push_str(&format!(",fps={fps}[vid_raw]"));
+        vchain.push_str("[vid_raw]");
         parts.push(vchain);
 
-        next_input_idx = 1;
+        // C4: Multiply existing [vid_raw] alpha with [vmask] instead of destructively overwriting!
         let vid_ready = if has_mask {
-            let mask_idx = next_input_idx;
-            next_input_idx += 1;
             parts.push(format!(
-                "[{mask_idx}:v]format=gray[vmask];[vid_raw][vmask]alphamerge[vid_masked]"
+                "[vid_raw]split=2[vrgb][va_src];\
+                 [va_src]alphaextract[va];\
+                 [1:v]fps={fps},format=gray[vm];\
+                 [va][vm]blend=all_mode=multiply:shortest=1[va_mul];\
+                 [vrgb][va_mul]alphamerge[vid_masked]"
             ));
             "vid_masked"
         } else {
@@ -452,25 +611,26 @@ pub fn build_filter_complex(
         };
 
         parts.push(format!(
-            "[{cur_label}][{vid_ready}]overlay=0:0:format=auto:shortest=1[stage_v]"
+            "[{cur_label}][{vid_ready}]overlay=0:0:format=rgb:shortest=1[stage_v]"
         ));
         cur_label = "stage_v".to_string();
     }
 
-    for ov_i in 0..overlay_count {
-        let inp_idx = next_input_idx + ov_i;
+    // Composite front overlays (above video or on zero-video canvas)
+    for &ov_i in &front_overlays {
+        let inp_idx = overlay_base_idx + ov_i;
         let ov = &req.overlays[ov_i];
         let next_label = format!("stage_ov_{ov_i}");
         let full_span = ov.start_sec <= 0.01 && ov.end_sec >= dur - 0.01;
         if full_span {
             parts.push(format!(
-                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=auto[{next_label}]"
+                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb[{next_label}]"
             ));
         } else {
             let s = ov.start_sec.max(0.0);
             let e = ov.end_sec.min(dur).max(s);
             parts.push(format!(
-                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=auto:enable='between(t,{s:.4},{e:.4})'[{next_label}]"
+                "[{cur_label}][{inp_idx}:v]overlay=0:0:format=rgb:enable='between(t,{s:.4},{e:.4})'[{next_label}]"
             ));
         }
         cur_label = next_label;
@@ -482,12 +642,21 @@ pub fn build_filter_complex(
 
 pub fn resolve_output_path(req: &ExportStickerRequest, settings: &AppSettings) -> PathBuf {
     if let Some(ref explicit) = req.output_path {
-        if !explicit.trim().is_empty() {
-            let mut p = PathBuf::from(explicit);
-            if p.extension().is_none() {
-                p.set_extension("webm");
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            // M14: Append .webm whenever extension is not case-insensitively "webm" (preserves dots in stem!)
+            let has_webm = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("webm"))
+                .unwrap_or(false);
+            if has_webm {
+                return p;
             }
-            return p;
+            let mut os = p.into_os_string();
+            os.push(".webm");
+            return PathBuf::from(os);
         }
     }
 
@@ -495,7 +664,7 @@ pub fn resolve_output_path(req: &ExportStickerRequest, settings: &AppSettings) -
         .suggested_name
         .as_deref()
         .filter(|s| !s.trim().is_empty())
-        .map(|s| sanitize_stem(s))
+        .map(sanitize_stem)
         .or_else(|| {
             req.video.as_ref().and_then(|v| {
                 Path::new(&v.path)
@@ -536,9 +705,39 @@ pub fn resolve_output_path(req: &ExportStickerRequest, settings: &AppSettings) -
     base_dir.join(file_name)
 }
 
-fn sanitize_stem(raw: &str) -> String {
+fn is_windows_reserved_name(stem: &str) -> bool {
+    let base = stem.split('.').next().unwrap_or(stem);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+pub fn sanitize_stem(raw: &str) -> String {
     let s: String = raw
         .chars()
+        .filter(|c| !c.is_control())
         .map(|c| {
             if matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*') {
                 '_'
@@ -550,6 +749,8 @@ fn sanitize_stem(raw: &str) -> String {
     let trimmed = s.trim().trim_matches('.');
     if trimmed.is_empty() {
         "sticker".to_string()
+    } else if is_windows_reserved_name(trimmed) {
+        format!("{trimmed}_file")
     } else {
         trimmed.to_string()
     }
@@ -571,10 +772,22 @@ fn null_sink() -> &'static str {
     }
 }
 
+/// L5: Map per-pass raw progress (0..1) into a monotonic overall progress range.
+fn map_pass_progress(phase: &str, raw_frac: f64) -> f64 {
+    let f = raw_frac.clamp(0.0, 1.0);
+    match phase {
+        "pass1" => 2.0 + f * 30.0,    // 2% -> 32%
+        "pass2" => 32.0 + f * 60.0,   // 32% -> 92%
+        "refining" => 62.0 + f * 33.0, // 62% -> 95%
+        _ => 2.0 + f * 93.0,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_ffmpeg_encode_pass(
     app: &AppHandle,
     ffmpeg: &Path,
+    job_guard: &Arc<JobGuard>,
     job_id: &str,
     video: Option<&ExportVideoSpec>,
     mask_path: Option<&Path>,
@@ -611,7 +824,8 @@ async fn run_ffmpeg_encode_pass(
         cmd.args(["-t", &format!("{src_read_dur:.4}"), "-i", &v.path]);
     }
     if let Some(mp) = mask_path {
-        cmd.arg("-i").arg(mp);
+        // C4: -loop 1 guarantees clean framesync across all frames when multiplying mask alpha
+        cmd.args(["-loop", "1", "-i"]).arg(mp);
     }
     for ov in overlay_paths {
         cmd.arg("-i").arg(ov);
@@ -690,6 +904,10 @@ async fn run_ffmpeg_encode_pass(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn FFmpeg VP9 encoder: {e}"))?;
+    let pid = child.id();
+    if let Some(p) = pid {
+        job_guard.assign_pid(p);
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -714,8 +932,9 @@ async fn run_ffmpeg_encode_pass(
             while let Ok(Some(line)) = lines.next_line().await {
                 if parse_progress_line(&line, &mut acc) {
                     if let Some(t) = acc.out_time_sec {
-                        let pct = ((t / duration_sec.max(0.1)) * 100.0).clamp(0.0, 99.0);
-                        if (pct - last_pct).abs() >= 3.0 || acc.finished {
+                        let frac = (t / duration_sec.max(0.1)).clamp(0.0, 1.0);
+                        let pct = map_pass_progress(&phase_p, frac);
+                        if (pct - last_pct).abs() >= 2.0 || acc.finished {
                             last_pct = pct;
                             emit_export_progress(
                                 &app_p,
@@ -739,20 +958,30 @@ async fn run_ffmpeg_encode_pass(
         }
     });
 
-    // Wait while polling cancellation every 100ms
     let status = loop {
         if cancel.load(Ordering::SeqCst) {
             let _ = child.kill().await;
             let _ = child.wait().await;
+            if let Some(p) = pid {
+                job_guard.release_pid(p);
+            }
             return Err("Export cancelled by user".to_string());
         }
         match child.try_wait() {
             Ok(Some(st)) => break st,
-            Ok(None) => tokio::time::sleep(Duration::from_millis(100)).await,
-            Err(e) => return Err(format!("FFmpeg wait error: {e}")),
+            Ok(None) => tokio::time::sleep(Duration::from_millis(80)).await,
+            Err(e) => {
+                if let Some(p) = pid {
+                    job_guard.release_pid(p);
+                }
+                return Err(format!("FFmpeg wait error: {e}"));
+            }
         }
     };
 
+    if let Some(p) = pid {
+        job_guard.release_pid(p);
+    }
     let _ = progress_task.await;
     let err_log = stderr_task.await.unwrap_or_default();
 
@@ -792,6 +1021,7 @@ pub async fn start_export_job(
         .map(|s| s.clone())
         .unwrap_or_default();
     let media_server = state.media_server.clone();
+    let job_guard = state.job_guard.clone();
     let job_id_bg = job_id.clone();
 
     tokio::spawn(async move {
@@ -802,19 +1032,16 @@ pub async fn start_export_job(
             &settings,
             &ffmpeg,
             &media_server,
+            &job_guard,
             &job_id_bg,
             &req,
             &cancel,
         )
         .await;
 
-        // Always deregister active export
-        {
-            use tauri::Manager;
-            if let Some(st) = app.try_state::<AppState>() {
-                if let Ok(mut map) = st.active_exports.lock() {
-                    map.remove(&job_id_bg);
-                }
+        if let Some(st) = app.try_state::<AppState>() {
+            if let Ok(mut map) = st.active_exports.lock() {
+                map.remove(&job_id_bg);
             }
         }
 
@@ -867,11 +1094,11 @@ async fn execute_export_pipeline(
     settings: &AppSettings,
     ffmpeg: &Path,
     media_server: &crate::media_server::MediaServer,
+    job_guard: &Arc<JobGuard>,
     job_id: &str,
     req: &ExportStickerRequest,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ExportFinishedEvent, String> {
-    let duration_sec = req.duration_sec.clamp(0.25, 60.0);
     let cap_bytes = if req.encoding.target_max_bytes > 0 {
         req.encoding.target_max_bytes.min(TELEGRAM_MAX_BYTES)
     } else {
@@ -895,13 +1122,12 @@ async fn execute_export_pipeline(
             attempt: 1,
             fps: 30,
             bitrate_kbps: 0,
-            pct: 2.0,
+            pct: 1.0,
             est_bytes: None,
             message: "Preparing overlays and filter graph...".to_string(),
         },
     );
 
-    // Work directory for this job (cleaned up at end)
     let work_dir = paths.temp_dir().join(job_id);
     std::fs::create_dir_all(&work_dir)
         .map_err(|e| format!("Failed to create export temp dir: {e}"))?;
@@ -912,10 +1138,10 @@ async fn execute_export_pipeline(
         settings,
         ffmpeg,
         media_server,
+        job_guard,
         job_id,
         req,
         &work_dir,
-        duration_sec,
         cap_bytes,
         sweet_min,
         cancel,
@@ -933,10 +1159,10 @@ async fn execute_export_inner(
     settings: &AppSettings,
     ffmpeg: &Path,
     media_server: &crate::media_server::MediaServer,
+    job_guard: &Arc<JobGuard>,
     job_id: &str,
     req: &ExportStickerRequest,
     work_dir: &Path,
-    duration_sec: f64,
     cap_bytes: u64,
     sweet_min: u64,
     cancel: &Arc<AtomicBool>,
@@ -959,9 +1185,17 @@ async fn execute_export_inner(
         overlay_paths.push(p);
     }
 
-    // 2. Probe source video if present + optional supersampled mask PNG
+    // 2. Probe source video (with C3 rotation+SAR display dims!) & clamp effective duration (H5)
+    let mut duration_sec = req.duration_sec.clamp(0.25, 60.0);
     let (video_dims, video_has_alpha) = if let Some(ref v) = req.video {
-        let probe = probe_media(paths, Path::new(&v.path), MediaKind::Video).await?;
+        let probe = probe_media(paths, Path::new(&v.path), MediaKind::Video, Some(job_guard)).await?;
+        if let Some(vdur) = probe.duration_sec {
+            let speed = v.speed.clamp(0.1, 10.0);
+            let avail = ((vdur - v.start_sec.max(0.0)).max(0.0) / speed).max(0.25);
+            if duration_sec > avail {
+                duration_sec = avail.clamp(0.25, 60.0);
+            }
+        }
         (Some((probe.width, probe.height)), probe.has_alpha)
     } else {
         (None, false)
@@ -991,11 +1225,59 @@ async fn execute_export_inner(
     let mut chosen_file = work_dir.join("best.webm");
     let mut chosen_fps: u32 = req.encoding.manual_fps.unwrap_or(30).clamp(5, 30);
 
-    if is_manual {
-        let fps = chosen_fps;
-        let br = req.encoding.manual_bitrate_kbps.unwrap_or(680).clamp(32, 4000);
+    // H6: Try fast path for static single-overlay zero-video sticker, falling back to auto-fit if > cap_bytes!
+    let mut run_autofit = !is_manual;
+    if !is_manual && req.video.is_none() && req.overlays.len() <= 1 {
+        let fps = 10;
         let fc = build_filter_complex(
             req,
+            duration_sec,
+            None,
+            false,
+            overlay_paths.len(),
+            fps,
+            has_alpha,
+            false,
+        );
+        passes_run += 1;
+        run_ffmpeg_encode_pass(
+            app,
+            ffmpeg,
+            job_guard,
+            job_id,
+            None,
+            None,
+            &overlay_paths,
+            &fc,
+            duration_sec,
+            fps,
+            800,
+            Some(18),
+            req.encoding.cpu_used,
+            has_alpha,
+            None,
+            &chosen_file,
+            "pass2",
+            1,
+            1,
+            1,
+            "Encoding transparent canvas sticker...",
+            cancel,
+        )
+        .await?;
+        let sz = std::fs::metadata(&chosen_file).map(|m| m.len()).unwrap_or(u64::MAX);
+        if sz <= cap_bytes {
+            chosen_fps = fps;
+            run_autofit = false;
+        }
+    }
+
+    if is_manual {
+        let fps = chosen_fps;
+        let br = req.encoding.manual_bitrate_kbps.unwrap_or(680).clamp(MIN_BITRATE_KBPS, 4000);
+        let fc = build_filter_complex(
+            req,
+            duration_sec,
             video_dims,
             mask_path.is_some(),
             overlay_paths.len(),
@@ -1009,6 +1291,7 @@ async fn execute_export_inner(
             run_ffmpeg_encode_pass(
                 app,
                 ffmpeg,
+                job_guard,
                 job_id,
                 req.video.as_ref(),
                 mask_path.as_deref(),
@@ -1034,6 +1317,7 @@ async fn execute_export_inner(
             run_ffmpeg_encode_pass(
                 app,
                 ffmpeg,
+                job_guard,
                 job_id,
                 req.video.as_ref(),
                 mask_path.as_deref(),
@@ -1060,6 +1344,7 @@ async fn execute_export_inner(
             run_ffmpeg_encode_pass(
                 app,
                 ffmpeg,
+                job_guard,
                 job_id,
                 req.video.as_ref(),
                 mask_path.as_deref(),
@@ -1082,37 +1367,7 @@ async fn execute_export_inner(
             )
             .await?;
         }
-    } else if req.video.is_none() && req.overlays.len() <= 1 {
-        // Fast path for static zero-video transparent PNG sticker (typically ~13-25 KiB in <1s)
-        let fps = 10;
-        chosen_fps = fps;
-        let fc = build_filter_complex(req, None, false, overlay_paths.len(), fps, has_alpha, false);
-        passes_run += 1;
-        run_ffmpeg_encode_pass(
-            app,
-            ffmpeg,
-            job_id,
-            None,
-            None,
-            &overlay_paths,
-            &fc,
-            duration_sec,
-            fps,
-            800,
-            Some(18),
-            req.encoding.cpu_used,
-            has_alpha,
-            None,
-            &chosen_file,
-            "pass2",
-            1,
-            1,
-            1,
-            "Encoding transparent canvas sticker...",
-            cancel,
-        )
-        .await?;
-    } else {
+    } else if run_autofit {
         // Bi-Directional Smart 255.4 KiB Auto-Fit + Auto-FPS Escalation Ladder
         let start_fps = choose_initial_fps(duration_sec, has_alpha, cap_bytes);
         let start_idx = FPS_LADDER
@@ -1125,8 +1380,12 @@ async fn execute_export_inner(
         let mut attempt_counter: u32 = 0;
 
         'ladder: for (rung_offset, &fps) in FPS_LADDER[start_idx..].iter().enumerate() {
-            // At 10 fps final rung, also allow a light denoise pass if needed
-            let denoise_variants: &[bool] = if fps == 10 { &[false, true] } else { &[false] };
+            // C5: Only try hqdn3d denoise rung at 10 fps when !has_alpha
+            let denoise_variants: &[bool] = if fps == 10 && !has_alpha {
+                &[false, true]
+            } else {
+                &[false]
+            };
             for &use_denoise in denoise_variants {
                 let cpu_effort = if rung_offset >= 2 || use_denoise {
                     1
@@ -1135,6 +1394,7 @@ async fn execute_export_inner(
                 };
                 let fc = build_filter_complex(
                     req,
+                    duration_sec,
                     video_dims,
                     mask_path.is_some(),
                     overlay_paths.len(),
@@ -1145,12 +1405,12 @@ async fn execute_export_inner(
                 let log_prefix = work_dir.join(format!("p1_f{fps}_d{}", use_denoise as u8));
                 let mut cur_kbps = initial_bitrate_kbps(duration_sec, has_alpha, cap_bytes);
 
-                // Pass 1 (once per FPS rung!)
                 passes_run += 1;
                 attempt_counter += 1;
                 run_ffmpeg_encode_pass(
                     app,
                     ffmpeg,
+                    job_guard,
                     job_id,
                     req.video.as_ref(),
                     mask_path.as_deref(),
@@ -1190,6 +1450,7 @@ async fn execute_export_inner(
                     run_ffmpeg_encode_pass(
                         app,
                         ffmpeg,
+                        job_guard,
                         job_id,
                         req.video.as_ref(),
                         mask_path.as_deref(),
@@ -1226,7 +1487,7 @@ async fn execute_export_inner(
                             attempt: attempt_counter,
                             fps,
                             bitrate_kbps: cur_kbps,
-                            pct: 92.0,
+                            pct: 95.0,
                             est_bytes: Some(sz),
                             message: format!(
                                 "Pass result: {:.1} KiB ({fps} fps, {cur_kbps} kbps)",
@@ -1259,7 +1520,6 @@ async fn execute_export_inner(
                     }
                 }
 
-                // If we already have a valid <=cap result on this rung, stop escalating FPS
                 if best_valid_file.is_some() {
                     break 'ladder;
                 }
@@ -1299,25 +1559,65 @@ async fn execute_export_inner(
         patched_duration_ms = Some(patched);
     }
 
-    // 4. Atomic move/copy to final destination
-    let tmp_final = final_output.with_extension("webm.tmp");
+    // 4. M14: Atomic move/copy to final destination with retry + guaranteed temp cleanup
+    let tmp_final = final_output.with_file_name(format!(
+        "{}.{}.tmp",
+        final_output
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("sticker.webm"),
+        &Uuid::new_v4().simple().to_string()[..6]
+    ));
     if tokio::fs::rename(&chosen_file, &tmp_final).await.is_err() {
-        tokio::fs::copy(&chosen_file, &tmp_final)
-            .await
-            .map_err(|e| format!("Failed to write output file {}: {e}", final_output.display()))?;
+        if let Err(e) = tokio::fs::copy(&chosen_file, &tmp_final).await {
+            let _ = tokio::fs::remove_file(&tmp_final).await;
+            return Err(format!(
+                "Failed to write output file {}: {e}",
+                final_output.display()
+            ));
+        }
     }
-    if final_output.exists() {
-        let _ = tokio::fs::remove_file(&final_output).await;
+
+    let mut finalized = false;
+    let mut last_err = String::new();
+    for attempt in 0..8u32 {
+        if final_output.exists() {
+            let _ = tokio::fs::remove_file(&final_output).await;
+        }
+        match tokio::fs::rename(&tmp_final, &final_output).await {
+            Ok(_) => {
+                finalized = true;
+                break;
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 7 {
+                    tokio::time::sleep(Duration::from_millis(150)).await;
+                }
+            }
+        }
     }
-    tokio::fs::rename(&tmp_final, &final_output)
-        .await
-        .map_err(|e| format!("Failed to finalize output file {}: {e}", final_output.display()))?;
+    if !finalized {
+        let _ = tokio::fs::remove_file(&tmp_final).await;
+        return Err(format!(
+            "Failed to finalize output file {} (file may be locked): {last_err}",
+            final_output.display()
+        ));
+    }
 
     let final_size = std::fs::metadata(&final_output)
         .map_err(|e| format!("Cannot stat final sticker: {e}"))?
         .len();
 
+    // L3: Unregister previous preview route before registering the new one
     let preview_id = format!("preview_{job_id}");
+    if let Some(st) = app.try_state::<AppState>() {
+        if let Ok(mut prev) = st.last_preview_route.lock() {
+            if let Some(old_id) = prev.replace(preview_id.clone()) {
+                media_server.unregister(&old_id);
+            }
+        }
+    }
     let preview_url = media_server.register_file(&preview_id, final_output.clone(), "video/webm");
 
     Ok(ExportFinishedEvent {
@@ -1344,66 +1644,87 @@ mod tests {
     use crate::models::{ExportCanvasBg, ExportEncodingConfig, ExportOverlaySpec};
 
     #[test]
-    fn test_ebml_patch_float64_and_timecode_scale() {
-        // Synthetic Segment Info (0x15 0x49 0xA9 0x66) with TimecodeScale = 1_000_000 (0x0F4240) and float64 Duration (0x44 0x89 0x88)
+    fn test_ebml_patch_with_realistic_ffmpeg_seekhead() {
+        // C2: Realistic FFmpeg WebM layout: EBML Header -> Segment -> SeekHead (containing SeekID = 0x1549A966!) -> Void -> Real Segment Info -> Duration
         let mut buf: Vec<u8> = vec![
-            0x1A, 0x45, 0xDF, 0xA3, // EBML header prefix
-            0x15, 0x49, 0xA9, 0x66, // Segment Info ID
-            0x95, // VINT size = 21 bytes (0x80 | 21)
-            0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40, // TimecodeScale = 1,000,000 ns
-            0x44, 0x89, 0x88, // Duration float64
-            0x40, 0xC3, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00, // 10000.0 ms
-            0xEC, 0x81, 0x00, // Void padding
+            // EBML Header (ID=0x1A45DFA3, size=4, payload=4 bytes)
+            0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01,
+            // Segment (ID=0x18538067, unknown size = 0x01FFFFFFFFFFFFFF)
+            0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
+            // SeekHead (ID=0x114D9B74, size=13) containing SeekID = 0x15 0x49 0xA9 0x66 (Info!)
+            0x11, 0x4D, 0x9B, 0x74, 0x8D,
+            0x4D, 0xBB, 0x8B,
+            0x53, 0xAB, 0x84, 0x15, 0x49, 0xA9, 0x66, // SeekID = Info (TRAP for naive search!)
+            0x53, 0xAC, 0x81, 0x20, // SeekPosition
+            // Void (ID=0xEC, size=2)
+            0xEC, 0x82, 0x00, 0x00,
+            // REAL Segment Info (ID=0x1549A966, size=18)
+            0x15, 0x49, 0xA9, 0x66, 0x92,
+            // TimecodeScale = 1_000_000 ns (0x0F4240)
+            0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40,
+            // Duration float64 = 10000.0 ms
+            0x44, 0x89, 0x88,
+            0x40, 0xC3, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
+        let seekhead_snapshot = buf[21..39].to_vec();
+        let dur_start = buf.len() - 8;
+
         let patched = patch_webm_duration_bytes(&mut buf, 420.69).unwrap();
         assert!((patched - 420.69).abs() < 1e-6);
-        let dur_bytes: [u8; 8] = buf[19..27].try_into().unwrap();
-        let dur_val = f64::from_be_bytes(dur_bytes);
-        assert!((dur_val - 420.69).abs() < 1e-9);
+        // SeekHead must be completely untouched!
+        assert_eq!(&buf[21..39], seekhead_snapshot.as_slice());
+        // Real Duration inside Segment Info must be patched!
+        let dur_bytes: [u8; 8] = buf[dur_start..dur_start + 8].try_into().unwrap();
+        assert!((f64::from_be_bytes(dur_bytes) - 420.69).abs() < 1e-9);
     }
 
     #[test]
     fn test_ebml_patch_float32_and_custom_scale() {
-        // TimecodeScale = 500_000 ns (0.5 ms per tick) -> 420.69 ms = 841.38 ticks
+        // EBML Header (empty) + Segment + Info with Duration BEFORE TimecodeScale (500,000 ns)
         let mut buf: Vec<u8> = vec![
-            0x15, 0x49, 0xA9, 0x66,
-            0x8E, // 14 bytes
-            0x2A, 0xD7, 0xB1, 0x83, 0x07, 0xA1, 0x20, // 500,000 ns
-            0x44, 0x89, 0x84, // float32
-            0x44, 0x7A, 0x00, 0x00, // 1000.0f32
+            0x1A, 0x45, 0xDF, 0xA3, 0x80,
+            0x18, 0x53, 0x80, 0x67, 0x93, // Segment size = 19
+            0x15, 0x49, 0xA9, 0x66, 0x8E, // Info size = 14
+            0x44, 0x89, 0x84, 0x44, 0x7A, 0x00, 0x00, // Duration float32
+            0x2A, 0xD7, 0xB1, 0x83, 0x07, 0xA1, 0x20, // TimecodeScale = 500,000 ns
         ];
         patch_webm_duration_bytes(&mut buf, 420.69).unwrap();
-        let dur_bytes: [u8; 4] = buf[15..19].try_into().unwrap();
+        let dur_bytes: [u8; 4] = buf[18..22].try_into().unwrap();
         let dur_val = f32::from_be_bytes(dur_bytes);
         assert!((dur_val - 841.38).abs() < 0.01);
     }
 
     #[test]
-    fn test_bidirectional_solver_up_down_and_saturation() {
+    fn test_bidirectional_solver_up_down_saturation_and_floor() {
         let mut b = BitrateBounds::default();
-        // 1. Undershoot (200 KiB = 204_800 B < 253_952 B) -> MUST scale UP
+        // 1. Undershoot (200 KiB < 248 KiB) -> MUST scale UP
         let d1 = solve_next_bitrate(500, 204_800, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 30, &mut b);
         match d1 {
             SolverDecision::Retry { next_kbps } => assert!(next_kbps > 600),
             other => panic!("Expected upward Retry, got {other:?}"),
         }
 
-        // 2. Overshoot (275_000 B > 261_500 B) -> MUST nudge DOWN via bisection
+        // 2. Overshoot -> MUST nudge DOWN via bisection
         let d2 = solve_next_bitrate(680, 275_000, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 30, &mut b);
         match d2 {
             SolverDecision::Retry { next_kbps } => assert!(next_kbps > 500 && next_kbps < 680),
             other => panic!("Expected bisected downward Retry, got {other:?}"),
         }
 
-        // 3. Sweet spot hit (256_000 B) -> Accept
+        // 3. Sweet spot hit -> Accept
         let d3 = solve_next_bitrate(600, 256_000, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 30, &mut b);
         assert_eq!(d3, SolverDecision::Accept);
 
-        // 4. Saturation guard: +50% bitrate yields <2% size growth -> Saturated
+        // 4. Saturation guard
         let mut sat_bounds = BitrateBounds::default();
         let _ = solve_next_bitrate(1000, 25_000, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 30, &mut sat_bounds);
         let d4 = solve_next_bitrate(1500, 25_200, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 30, &mut sat_bounds);
         assert_eq!(d4, SolverDecision::Saturated);
+
+        // 5. H6: Floor dead-loop guard at 10 fps / 12 kbps -> must Accept, NOT Retry(12)
+        let mut floor_bounds = BitrateBounds::default();
+        let d5 = solve_next_bitrate(12, 300_000, SAFE_CAP_BYTES, SWEET_SPOT_MIN_BYTES, 10, &mut floor_bounds);
+        assert_eq!(d5, SolverDecision::Accept);
     }
 
     #[test]
@@ -1416,28 +1737,50 @@ mod tests {
         let info = reader.next_frame(&mut data).unwrap();
         assert_eq!(info.width, 512);
         assert_eq!(info.height, 512);
-        // Corner (0,0) transparent, center (256,256) opaque
         assert_eq!(data[0], 0);
         assert_eq!(data[256 * 512 + 256], 255);
         let _ = std::fs::remove_file(&circle_path);
     }
 
     #[test]
-    fn test_build_filter_complex_zero_video_and_timed_overlay() {
+    fn test_filter_complex_alpha_multiply_underlay_and_no_hqdn3d_on_alpha() {
         let req = ExportStickerRequest {
             output_path: None,
             suggested_name: Some("badge".to_string()),
-            video: None,
+            video: Some(ExportVideoSpec {
+                path: "clip.mp4".into(),
+                start_sec: 0.0,
+                duration_sec: 3.0,
+                speed: 1.0,
+                pan_x: 0.0,
+                pan_y: 0.0,
+                zoom: 1.0,
+                rotation_deg: 0.0,
+                flip_h: false,
+                flip_v: false,
+                opacity: 0.8,
+                mask_kind: "circle".into(),
+                mask_radius_px: 0.0,
+            }),
             duration_sec: 3.0,
             canvas_bg: ExportCanvasBg {
                 mode: "transparent".to_string(),
                 color: "#000000".to_string(),
             },
-            overlays: vec![ExportOverlaySpec {
-                png_base64: String::new(),
-                start_sec: 0.5,
-                end_sec: 2.5,
-            }],
+            overlays: vec![
+                ExportOverlaySpec {
+                    png_base64: String::new(),
+                    start_sec: 0.0,
+                    end_sec: 3.0,
+                    behind_video: true,
+                },
+                ExportOverlaySpec {
+                    png_base64: String::new(),
+                    start_sec: 0.5,
+                    end_sec: 2.5,
+                    behind_video: false,
+                },
+            ],
             encoding: ExportEncodingConfig {
                 mode: "auto_fit".to_string(),
                 target_max_bytes: SAFE_CAP_BYTES,
@@ -1452,9 +1795,60 @@ mod tests {
                 two_pass: true,
             },
         };
-        let fc = build_filter_complex(&req, None, false, 1, 10, true, false);
-        assert!(fc.contains("color=c=black@0.0:s=512x512"));
-        assert!(fc.contains("enable='between(t,0.5000,2.5000)'"));
-        assert!(fc.ends_with("format=yuva420p[out]"));
+        let fc = build_filter_complex(&req, 3.0, Some((1080, 1920)), true, 2, 10, true, true);
+        // C3: setsar=1
+        assert!(fc.contains("setsar=1"));
+        // C4: alpha multiply instead of destructive overwrite
+        assert!(fc.contains("alphaextract"));
+        assert!(fc.contains("blend=all_mode=multiply"));
+        // C5: hqdn3d MUST NOT appear when has_alpha == true
+        assert!(!fc.contains("hqdn3d"));
+        // C6: underlay [stage_ul_0] composited BEFORE video [stage_v], front overlay AFTER
+        let pos_ul = fc.find("[stage_ul_0]").unwrap();
+        let pos_v = fc.find("[stage_v]").unwrap();
+        let pos_ov = fc.find("[stage_ov_1]").unwrap();
+        assert!(pos_ul < pos_v && pos_v < pos_ov);
+        // L1: unrotated full-cover video skips pad completely!
+        assert!(!fc.contains(",pad="));
+    }
+
+    #[test]
+    fn test_resolve_output_path_dots_and_reserved_names() {
+        let mut req = ExportStickerRequest {
+            output_path: Some("C:\\out\\clip.v2".into()),
+            suggested_name: None,
+            video: None,
+            duration_sec: 1.0,
+            canvas_bg: ExportCanvasBg {
+                mode: "transparent".into(),
+                color: "#000000".into(),
+            },
+            overlays: vec![],
+            encoding: ExportEncodingConfig {
+                mode: "auto_fit".into(),
+                target_max_bytes: SAFE_CAP_BYTES,
+                sweet_spot_min_bytes: SWEET_SPOT_MIN_BYTES,
+                long_sticker_mode: false,
+                patch_duration_ms: 420.69,
+                manual_crf: None,
+                manual_bitrate_kbps: None,
+                manual_fps: None,
+                cpu_used: 2,
+                scaling_algo: "lanczos".into(),
+                two_pass: true,
+            },
+        };
+        let settings = AppSettings::default();
+        assert_eq!(
+            resolve_output_path(&req, &settings),
+            PathBuf::from("C:\\out\\clip.v2.webm")
+        );
+        req.output_path = Some("C:\\out\\clip.WEBM".into());
+        assert_eq!(
+            resolve_output_path(&req, &settings),
+            PathBuf::from("C:\\out\\clip.WEBM")
+        );
+        assert_eq!(sanitize_stem("CON"), "CON_file");
+        assert_eq!(sanitize_stem("hello\x07world"), "helloworld");
     }
 }

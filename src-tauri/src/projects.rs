@@ -255,6 +255,14 @@ where
 
     let pdir = project_dir(paths, &id)?;
     let assets_dir = pdir.join("assets");
+
+    // M16: Validate & decode preview_png_base64 BEFORE mutating/pruning assets/
+    let preview_png_bytes = if !req.preview_png_base64.trim().is_empty() {
+        Some(decode_png_base64(&req.preview_png_base64)?)
+    } else {
+        None
+    };
+
     fs::create_dir_all(&assets_dir)
         .map_err(|e| format!("Cannot create project directory {}: {e}", pdir.display()))?;
 
@@ -323,9 +331,8 @@ where
         }
     }
 
-    // 4. Write preview.png atomically if provided
-    if !req.preview_png_base64.trim().is_empty() {
-        let png_bytes = decode_png_base64(&req.preview_png_base64)?;
+    // 4. Write pre-validated preview.png atomically if provided
+    if let Some(png_bytes) = preview_png_bytes {
         atomic_write_bytes(&pdir.join("preview.png"), &png_bytes)?;
     }
 
@@ -374,6 +381,7 @@ where
         .unwrap_or_default();
 
     let mut media_assets = Vec::with_capacity(asset_refs.len());
+    let mut missing_assets = Vec::new();
     for aref in asset_refs {
         // Resolve strictly inside projects/<id>/assets/
         let candidate_name = Path::new(&aref.rel_path)
@@ -383,6 +391,7 @@ where
             .unwrap_or_else(|| stored_asset_filename(&aref.asset_id, &aref.file_name));
         let asset_path = pdir.join("assets").join(&candidate_name);
         if !asset_path.is_file() {
+            missing_assets.push(aref.file_name.clone());
             continue;
         }
         let mime = mime_for_path(&asset_path);
@@ -392,12 +401,55 @@ where
             .map(|m| m.len())
             .unwrap_or(aref.size_bytes);
         let mtime_ms = file_mtime_ms(&asset_path);
+        let cache_key = crate::proxy::media_cache_key(&asset_path, size_bytes, mtime_ms);
+
+        // H7: Re-attach cached video poster/proxy if present on disk
         let thumb_url = if aref.kind == MediaKind::Image {
             Some(src_url.clone())
         } else {
+            let cached_poster = paths.thumbs_dir().join(format!("{cache_key}_poster.jpg"));
+            if cached_poster.is_file() {
+                Some(register_asset(
+                    &format!("{reg_id}_thumb"),
+                    cached_poster,
+                    "image/jpeg",
+                ))
+            } else {
+                None
+            }
+        };
+
+        let needs_proxy = if aref.kind == MediaKind::Video {
+            crate::ffmpeg::should_build_scrub_proxy(
+                aref.codec.as_deref(),
+                aref.pix_fmt.as_deref(),
+                aref.width,
+                aref.height,
+                None,
+                aref.has_alpha,
+            )
+        } else {
+            false
+        };
+
+        let proxy_url = if aref.kind == MediaKind::Video {
+            if !needs_proxy {
+                Some(src_url.clone())
+            } else {
+                let cached_proxy = paths.proxies_dir().join(format!("{cache_key}.mp4"));
+                if cached_proxy.is_file() {
+                    Some(register_asset(
+                        &format!("{reg_id}_proxy"),
+                        cached_proxy,
+                        "video/mp4",
+                    ))
+                } else {
+                    None
+                }
+            }
+        } else {
             None
         };
-        let needs_proxy = aref.kind == MediaKind::Video;
 
         media_assets.push(MediaAsset {
             id: aref.asset_id,
@@ -418,7 +470,7 @@ where
             mtime_ms,
             src_url,
             thumb_url,
-            proxy_url: None,
+            proxy_url,
         });
     }
 
@@ -427,6 +479,7 @@ where
         summary,
         document: stored.document,
         media_assets,
+        missing_assets,
     })
 }
 
@@ -574,6 +627,7 @@ pub fn duplicate_project(
 pub fn delete_project(state: &AppState, id: &str) -> Result<(), String> {
     delete_project_core(&state.paths, id)?;
     state.media_server.unregister(&format!("prj_prev_{id}"));
+    state.media_server.unregister_prefix(&format!("prj_{id}_"));
     Ok(())
 }
 

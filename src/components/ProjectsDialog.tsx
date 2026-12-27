@@ -39,6 +39,8 @@ export function ProjectsDialog({
     state,
     saveCurrentProject,
     loadSavedProject,
+    syncRenamedProject,
+    syncDeletedProject,
     pushToast,
   } = useEditor();
 
@@ -122,6 +124,7 @@ export function ProjectsDialog({
     }
     try {
       await bridge.renameProject(id, trimmed);
+      syncRenamedProject(id, trimmed);
       setRenamingId(null);
       await fetchProjects();
       pushToast(`Renamed to "${trimmed}"`, 'ok');
@@ -147,9 +150,15 @@ export function ProjectsDialog({
     }
     try {
       await bridge.deleteProject(p.id);
+      syncDeletedProject(p.id);
       setConfirmDeleteId(null);
       await fetchProjects();
-      pushToast(`Deleted "${p.name}"`, 'info');
+      pushToast(
+        state.activeProjectId === p.id
+          ? `Deleted active project "${p.name}" (save again to keep your canvas)`
+          : `Deleted "${p.name}"`,
+        'info',
+      );
     } catch (e) {
       pushToast(String(e), 'err');
     }
@@ -379,11 +388,21 @@ export function ProjectsDialog({
                         <button
                           type="button"
                           className={`btn btn-xs${confirmDeleteId === p.id ? ' btn-accent' : ' btn-danger-ghost'}`}
-                          title={confirmDeleteId === p.id ? 'Click again to delete permanently' : 'Delete project'}
+                          title={
+                            confirmDeleteId === p.id
+                              ? isCurrent
+                                ? 'This is the open project — click again to delete permanently'
+                                : 'Click again to delete permanently'
+                              : 'Delete project'
+                          }
                           aria-label={`Delete ${p.name}`}
                           onClick={() => handleDelete(p)}
                         >
-                          {confirmDeleteId === p.id ? 'Sure?' : <Trash2 size={11} />}
+                          {confirmDeleteId === p.id
+                            ? isCurrent
+                              ? 'Delete Active?'
+                              : 'Sure?'
+                            : <Trash2 size={11} />}
                         </button>
                       </div>
                     </div>

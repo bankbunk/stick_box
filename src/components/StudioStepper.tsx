@@ -42,8 +42,10 @@ export function StudioStepper({
     const parsed = Number.parseFloat(raw.replace(/[^0-9.-]/g, ''));
     if (Number.isFinite(parsed)) {
       const next = Number(clamp(parsed, min, max).toFixed(decimals));
-      onChange(next);
       setDraft(formatVal(next));
+      if (Math.abs(next - value) > 1e-6) {
+        onChange(next);
+      }
     } else {
       setDraft(formatVal(value));
     }
@@ -76,7 +78,6 @@ export function StudioStepper({
           onChange={(e) => setDraft(e.target.value)}
           onKeyDown={(e) => {
             if (e.key === 'Enter') {
-              commit(draft);
               e.currentTarget.blur();
             } else if (e.key === 'ArrowUp') {
               e.preventDefault();

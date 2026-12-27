@@ -9,7 +9,7 @@ import {
   useState,
   type ReactNode,
 } from 'react';
-import { bridge } from './bridge';
+import { bridge, sanitizeAppSettings } from './bridge';
 import { clamp, sanitizeBaseName } from './format';
 import {
   CANVAS_SIZE,
@@ -62,6 +62,7 @@ export interface CanvasCaptureHandlers {
 }
 
 export interface EditorSnapshot {
+  mediaBin: MediaAsset[];
   activeVideoId: string | null;
   canvasBg: CanvasBgState;
   layers: Layer[];
@@ -158,6 +159,7 @@ function createInitialState(): EditorState {
 
 function takeSnapshot(state: EditorState): EditorSnapshot {
   return {
+    mediaBin: state.mediaBin.map((a) => ({ ...a })),
     activeVideoId: state.activeVideoId,
     canvasBg: { ...state.canvasBg },
     layers: structuredClone(state.layers),
@@ -220,7 +222,7 @@ type Action =
   | { type: 'SET_PREVIEW_FONT'; fontFamily: string | null }
   | { type: 'SET_TIMELINE'; patch: Partial<TimelineState>; recordHistory?: boolean }
   | { type: 'SET_DURATION_SEC'; durationSec: number; recordHistory?: boolean }
-  | { type: 'SET_EXPORT_CONFIG'; patch: Partial<ExportConfig> }
+  | { type: 'SET_EXPORT_CONFIG'; patch: Partial<ExportConfig>; markDirty?: boolean }
   | { type: 'EXPORT_STARTED'; jobId: string }
   | { type: 'EXPORT_PROGRESS'; ev: ExportProgressEvent }
   | { type: 'EXPORT_FINISHED'; ev: ExportFinishedEvent }
@@ -228,6 +230,8 @@ type Action =
   | { type: 'REDO' }
   | { type: 'NEW_CANVAS'; defaultSettings?: AppSettings }
   | { type: 'MARK_PROJECT_SAVED'; summary: ProjectSummary }
+  | { type: 'SYNC_RENAMED_PROJECT'; id: string; name: string }
+  | { type: 'SYNC_DELETED_PROJECT'; id: string }
   | { type: 'LOAD_PROJECT'; loaded: LoadedProject };
 
 function editorReducer(state: EditorState, action: Action): EditorState {
@@ -431,7 +435,10 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const clone = structuredClone(orig);
       clone.id = makeUid(orig.type.slice(0, 3));
       clone.name = `${orig.name} Copy`;
-      if ('x' in clone && 'y' in clone) {
+      if (clone.type === 'freehand') {
+        clone.x = clamp(clone.x + 16, -CANVAS_SIZE, CANVAS_SIZE);
+        clone.y = clamp(clone.y + 16, -CANVAS_SIZE, CANVAS_SIZE);
+      } else if ('x' in clone && 'y' in clone) {
         clone.x = clamp(clone.x + 16, 16, CANVAS_SIZE - 16);
         clone.y = clamp(clone.y + 16, 16, CANVAS_SIZE - 16);
       }
@@ -499,15 +506,47 @@ function editorReducer(state: EditorState, action: Action): EditorState {
 
     case 'SET_TIMELINE': {
       const hist = action.recordHistory ? pushHistory(state, true) : null;
+      const merged: TimelineState = { ...state.timeline, ...action.patch };
+      const vid = state.mediaBin.find((a) => a.id === state.activeVideoId);
+      const vidDur = vid?.durationSec ?? 0;
+      let nextLayers = state.layers;
+
+      if (vidDur > 0 && (action.patch.inSec !== undefined || action.patch.speed !== undefined)) {
+        const speed = clamp(merged.speed, 0.25, 8.0);
+        merged.speed = speed;
+        merged.inSec = clamp(merged.inSec, 0, Math.max(0, vidDur - 0.05));
+        const maxPlayable = Math.max(0.5, (vidDur - merged.inSec) / speed);
+        const maxDur = state.exportConfig.longStickerMode ? 60.0 : 3.0;
+        const clampedDur = clamp(Number(merged.durationSec.toFixed(3)), 0.5, Math.min(maxDur, maxPlayable));
+        if (Math.abs(clampedDur - merged.durationSec) > 0.001) {
+          const prevDur = merged.durationSec;
+          merged.durationSec = clampedDur;
+          nextLayers = state.layers.map((l) => {
+            const wasFullEnd = Math.abs(l.endSec - prevDur) < 0.02 || l.endSec > clampedDur;
+            const nextEnd = wasFullEnd ? clampedDur : clamp(l.endSec, 0.05, clampedDur);
+            const nextStart = clamp(l.startSec, 0, Math.max(0, nextEnd - 0.05));
+            return { ...l, startSec: nextStart, endSec: nextEnd } as Layer;
+          });
+        }
+      }
+
       return {
         ...state,
         ...(hist ?? {}),
-        timeline: { ...state.timeline, ...action.patch },
+        layers: nextLayers,
+        timeline: merged,
       };
     }
 
     case 'SET_DURATION_SEC': {
-      const maxDur = state.exportConfig.longStickerMode ? 60.0 : 3.0;
+      const vid = state.mediaBin.find((a) => a.id === state.activeVideoId);
+      const vidDur = vid?.durationSec ?? 0;
+      const maxModeDur = state.exportConfig.longStickerMode ? 60.0 : 3.0;
+      const maxPlayable =
+        vidDur > 0
+          ? Math.max(0.5, (vidDur - state.timeline.inSec) / Math.max(0.25, state.timeline.speed))
+          : maxModeDur;
+      const maxDur = Math.min(maxModeDur, maxPlayable);
       const nextDur = clamp(Number(action.durationSec.toFixed(3)), 0.5, maxDur);
       const prevDur = state.timeline.durationSec;
       const hist = action.recordHistory ? pushHistory(state, true) : null;
@@ -543,7 +582,7 @@ function editorReducer(state: EditorState, action: Action): EditorState {
         exportConfig: nextCfg,
         timeline: nextTimeline,
         layers: nextLayers,
-        isDirty: true,
+        isDirty: action.markDirty === false ? state.isDirty : true,
       };
     }
 
@@ -566,11 +605,11 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       };
 
     case 'EXPORT_PROGRESS':
-      if (state.exportJobId && action.ev.jobId !== state.exportJobId) return state;
+      if (state.exportJobId === null || action.ev.jobId !== state.exportJobId) return state;
       return { ...state, exportProgress: action.ev };
 
     case 'EXPORT_FINISHED':
-      if (state.exportJobId && action.ev.jobId !== state.exportJobId) return state;
+      if (state.exportJobId === null || action.ev.jobId !== state.exportJobId) return state;
       return {
         ...state,
         exportActive: false,
@@ -586,6 +625,10 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const nextFuture = [takeSnapshot(state), ...state.future.slice(0, MAX_HISTORY - 1)];
       return {
         ...state,
+        mediaBin: prev.mediaBin.map((a) => {
+          const live = state.mediaBin.find((m) => m.id === a.id);
+          return live ? { ...a, proxyStatus: live.proxyStatus, proxyProgressPct: live.proxyProgressPct, proxyUrl: live.proxyUrl ?? a.proxyUrl, filmstrip: live.filmstrip ?? a.filmstrip } : { ...a };
+        }),
         activeVideoId: prev.activeVideoId,
         canvasBg: { ...prev.canvasBg },
         layers: structuredClone(prev.layers),
@@ -611,6 +654,10 @@ function editorReducer(state: EditorState, action: Action): EditorState {
       const nextPast = [...state.past.slice(-(MAX_HISTORY - 1)), takeSnapshot(state)];
       return {
         ...state,
+        mediaBin: next.mediaBin.map((a) => {
+          const live = state.mediaBin.find((m) => m.id === a.id);
+          return live ? { ...a, proxyStatus: live.proxyStatus, proxyProgressPct: live.proxyProgressPct, proxyUrl: live.proxyUrl ?? a.proxyUrl, filmstrip: live.filmstrip ?? a.filmstrip } : { ...a };
+        }),
         activeVideoId: next.activeVideoId,
         canvasBg: { ...next.canvasBg },
         layers: structuredClone(next.layers),
@@ -651,6 +698,19 @@ function editorReducer(state: EditorState, action: Action): EditorState {
         activeProjectId: action.summary.id,
         activeProjectName: action.summary.name,
         isDirty: false,
+      };
+
+    case 'SYNC_RENAMED_PROJECT':
+      if (state.activeProjectId !== action.id) return state;
+      return { ...state, activeProjectName: action.name };
+
+    case 'SYNC_DELETED_PROJECT':
+      if (state.activeProjectId !== action.id) return state;
+      return {
+        ...state,
+        activeProjectId: null,
+        activeProjectName: '',
+        isDirty: true,
       };
 
     case 'LOAD_PROJECT': {
@@ -722,8 +782,8 @@ export interface EditorContextValue {
   refreshFonts: (force?: boolean) => Promise<void>;
 
   // Media bin
-  importPaths: (paths: string[]) => Promise<void>;
-  pickAndImportMedia: (kind?: 'all' | 'video' | 'image') => Promise<void>;
+  importPaths: (paths: string[]) => Promise<MediaAsset[]>;
+  pickAndImportMedia: (kind?: 'all' | 'video' | 'image') => Promise<MediaAsset[]>;
   removeAsset: (assetId: string) => void;
   activateVideoAsset: (assetId: string) => void;
   clearVideoLayer: () => void;
@@ -773,6 +833,8 @@ export interface EditorContextValue {
   newCanvas: () => void;
   saveCurrentProject: (options?: { saveAs?: boolean; name?: string }) => Promise<ProjectSummary | null>;
   loadSavedProject: (id: string) => Promise<void>;
+  syncRenamedProject: (id: string, name: string) => void;
+  syncDeletedProject: (id: string) => void;
 
   // Canvas capture bridge (registered by StageCanvas.tsx)
   registerCanvasCapture: (handlers: CanvasCaptureHandlers | null) => void;
@@ -798,6 +860,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   settingsRef.current = settings;
   const toastSeq = useRef(1);
   const captureRef = useRef<CanvasCaptureHandlers | null>(null);
+  const exportBusyRef = useRef(false);
 
   const pushToast = useCallback((text: string, kind: ToastItem['kind'] = 'info') => {
     const id = toastSeq.current++;
@@ -810,7 +873,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const refreshBootstrap = useCallback(async () => {
     const boot = await bridge.getBootstrap();
     setSystem(boot.system);
-    setSettings({ ...DEFAULT_APP_SETTINGS, ...boot.settings });
+    setSettings(sanitizeAppSettings(boot.settings));
     setCacheStats(boot.cache);
   }, []);
 
@@ -831,11 +894,12 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     bridge.getBootstrap().then((boot) => {
       if (!mounted) return;
       setSystem(boot.system);
-      const mergedSettings = { ...DEFAULT_APP_SETTINGS, ...boot.settings };
+      const mergedSettings = sanitizeAppSettings(boot.settings);
       setSettings(mergedSettings);
       setCacheStats(boot.cache);
       dispatch({
         type: 'SET_EXPORT_CONFIG',
+        markDirty: false,
         patch: {
           longStickerMode: mergedSettings.longStickerMode,
           targetMaxBytes: mergedSettings.targetMaxBytes,
@@ -893,6 +957,9 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     bridge
       .onExportFinished((ev) => {
         if (!mounted) return;
+        const activeJobId = stateRef.current.exportJobId;
+        if (activeJobId === null || ev.jobId !== activeJobId) return;
+        exportBusyRef.current = false;
         dispatch({ type: 'EXPORT_FINISHED', ev });
         if (ev.ok) {
           setExportPreviewOpen(true);
@@ -960,10 +1027,11 @@ export function EditorProvider({ children }: { children: ReactNode }) {
 
   const saveSettings = useCallback(
     async (next: AppSettings) => {
-      setSettings(next);
+      const clean = sanitizeAppSettings(next);
+      setSettings(clean);
       try {
-        const saved = await bridge.updateSettings(next);
-        setSettings(saved);
+        const saved = await bridge.updateSettings(clean);
+        setSettings(sanitizeAppSettings(saved));
       } catch (e) {
         pushToast(String(e), 'err');
       }
@@ -992,38 +1060,50 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   }, [pushToast, refreshBootstrap]);
 
   const importPaths = useCallback(
-    async (paths: string[]) => {
-      if (paths.length === 0) return;
+    async (paths: string[]): Promise<MediaAsset[]> => {
+      if (paths.length === 0) return [];
       try {
+        const existingByPath = new Map(
+          stateRef.current.mediaBin.map((a) => [a.path.toLowerCase(), a]),
+        );
         const hadActiveVideo = stateRef.current.activeVideoId != null;
         const imported = await bridge.importMedia(paths);
         if (imported.length === 0) {
           pushToast('No supported video or image files found', 'err');
-          return;
+          return [];
         }
+        // Resolve canonical IDs matching what IMPORT_ASSETS reducer keeps (dedup by path)
+        const resolvedAssets = imported.map((a) => {
+          const existing = existingByPath.get(a.path.toLowerCase());
+          return existing ? { ...existing, ...a, id: existing.id } : a;
+        });
+
         dispatch({ type: 'IMPORT_ASSETS', assets: imported });
 
-        const firstVid = imported.find((a) => a.kind === 'video');
+        const firstVid = resolvedAssets.find((a) => a.kind === 'video');
         if (!hadActiveVideo && firstVid) {
           ensurePlaybackPrepared(firstVid.id);
           pushToast(`Loaded "${firstVid.fileName}"`, 'ok');
         } else {
           pushToast(
-            `Added ${imported.length} item${imported.length > 1 ? 's' : ''} to Media Bin`,
+            `Added ${resolvedAssets.length} item${resolvedAssets.length > 1 ? 's' : ''} to Media Bin`,
             'ok',
           );
         }
+        return resolvedAssets;
       } catch (e) {
         pushToast(`Import failed: ${String(e)}`, 'err');
+        return [];
       }
     },
     [ensurePlaybackPrepared, pushToast],
   );
 
   const pickAndImportMedia = useCallback(
-    async (kind: 'all' | 'video' | 'image' = 'all') => {
+    async (kind: 'all' | 'video' | 'image' = 'all'): Promise<MediaAsset[]> => {
       const paths = await bridge.pickMediaFiles(kind);
-      if (paths.length > 0) await importPaths(paths);
+      if (paths.length > 0) return importPaths(paths);
+      return [];
     },
     [importPaths],
   );
@@ -1307,7 +1387,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const startExport = useCallback(async () => {
     const st = stateRef.current;
     const curSettings = settingsRef.current;
-    if (st.exportActive) return;
+    if (st.exportActive || exportBusyRef.current) return;
 
     const vidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
     const vidAsset = vidLayer ? st.mediaBin.find((a) => a.id === vidLayer.assetId) : null;
@@ -1318,6 +1398,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       return;
     }
 
+    exportBusyRef.current = true;
+
     const baseName = sanitizeBaseName(
       st.activeProjectName || vidAsset?.fileName || 'transparent_sticker',
     );
@@ -1325,7 +1407,10 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     let explicitOutputPath: string | null = null;
     if (curSettings.exportDestination === 'ask') {
       const picked = await bridge.pickSaveStickerPath(`${baseName}_sticker.webm`);
-      if (!picked) return; // user cancelled save dialog
+      if (!picked) {
+        exportBusyRef.current = false;
+        return; // user cancelled save dialog
+      }
       explicitOutputPath = picked;
     }
 
@@ -1379,6 +1464,7 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       const ack = await bridge.exportSticker(request);
       dispatch({ type: 'EXPORT_STARTED', jobId: ack.jobId });
     } catch (e) {
+      exportBusyRef.current = false;
       pushToast(`Export failed to start: ${String(e)}`, 'err');
     }
   }, [pushToast]);
@@ -1397,6 +1483,11 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const redo = useCallback(() => dispatch({ type: 'REDO' }), []);
 
   const newCanvas = useCallback(() => {
+    const activeJobId = stateRef.current.exportJobId;
+    if (activeJobId) {
+      void bridge.cancelExport(activeJobId);
+    }
+    exportBusyRef.current = false;
     dispatch({ type: 'NEW_CANVAS', defaultSettings: settingsRef.current });
   }, []);
 
@@ -1478,6 +1569,11 @@ export function EditorProvider({ children }: { children: ReactNode }) {
   const loadSavedProject = useCallback(
     async (id: string) => {
       try {
+        const activeJobId = stateRef.current.exportJobId;
+        if (activeJobId) {
+          void bridge.cancelExport(activeJobId);
+        }
+        exportBusyRef.current = false;
         const loaded = await bridge.loadProject(id);
         dispatch({ type: 'LOAD_PROJECT', loaded });
         if (loaded.document.activeVideoId) {
@@ -1490,6 +1586,14 @@ export function EditorProvider({ children }: { children: ReactNode }) {
     },
     [ensurePlaybackPrepared, pushToast],
   );
+
+  const syncRenamedProject = useCallback((id: string, name: string) => {
+    dispatch({ type: 'SYNC_RENAMED_PROJECT', id, name });
+  }, []);
+
+  const syncDeletedProject = useCallback((id: string) => {
+    dispatch({ type: 'SYNC_DELETED_PROJECT', id });
+  }, []);
 
   const registerCanvasCapture = useCallback((handlers: CanvasCaptureHandlers | null) => {
     captureRef.current = handlers;
@@ -1555,6 +1659,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       newCanvas,
       saveCurrentProject,
       loadSavedProject,
+      syncRenamedProject,
+      syncDeletedProject,
       registerCanvasCapture,
     }),
     [
@@ -1613,6 +1719,8 @@ export function EditorProvider({ children }: { children: ReactNode }) {
       newCanvas,
       saveCurrentProject,
       loadSavedProject,
+      syncRenamedProject,
+      syncDeletedProject,
       registerCanvasCapture,
     ],
   );

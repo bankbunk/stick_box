@@ -2,11 +2,17 @@ use std::collections::HashMap;
 use std::io::ErrorKind;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use tokio::fs::File;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, AsyncWriteExt, BufReader, SeekFrom};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 use uuid::Uuid;
+
+const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+const MAX_HEADER_LINES: usize = 64;
+const MAX_LINE_BYTES: usize = 8192;
 
 #[derive(Debug, Clone)]
 struct RegisteredFile {
@@ -73,6 +79,13 @@ impl MediaServer {
         let safe_id = sanitize_route_id(id);
         if let Ok(mut map) = self.routes.write() {
             map.remove(&safe_id);
+        }
+    }
+
+    pub fn unregister_prefix(&self, prefix: &str) {
+        let safe_prefix = sanitize_route_id(prefix);
+        if let Ok(mut map) = self.routes.write() {
+            map.retain(|k, _| !k.starts_with(&safe_prefix));
         }
     }
 }
@@ -166,10 +179,13 @@ async fn handle_connection(
     let _ = stream.set_nodelay(true);
     let mut reader = BufReader::new(stream);
 
-    // Read request line
+    // Read request line with timeout and length guard
     let mut req_line = String::new();
-    let n = reader.read_line(&mut req_line).await?;
-    if n == 0 {
+    let n = match timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut req_line)).await {
+        Ok(Ok(n)) => n,
+        _ => return Ok(()),
+    };
+    if n == 0 || req_line.len() > MAX_LINE_BYTES {
         return Ok(());
     }
 
@@ -177,13 +193,19 @@ async fn handle_connection(
     let method = parts.next().unwrap_or("");
     let raw_target = parts.next().unwrap_or("");
 
-    // Read headers
+    // Read headers with timeout, line-count cap, and length guard
     let mut range_header: Option<String> = None;
-    loop {
+    for _ in 0..MAX_HEADER_LINES {
         let mut line = String::new();
-        let read = reader.read_line(&mut line).await?;
+        let read = match timeout(HEADER_READ_TIMEOUT, reader.read_line(&mut line)).await {
+            Ok(Ok(r)) => r,
+            _ => return Ok(()),
+        };
         if read == 0 || line == "\r\n" || line == "\n" {
             break;
+        }
+        if line.len() > MAX_LINE_BYTES {
+            return Ok(());
         }
         if let Some((k, v)) = line.split_once(':') {
             if k.trim().eq_ignore_ascii_case("range") {
@@ -286,7 +308,7 @@ async fn handle_connection(
          Content-Type: {}\r\n\
          Content-Length: {content_len}\r\n\
          Accept-Ranges: bytes\r\n\
-         Cache-Control: no-store\r\n\
+         Cache-Control: private, max-age=3600\r\n\
          Access-Control-Allow-Origin: *\r\n\
          Access-Control-Expose-Headers: Content-Range, Accept-Ranges, Content-Length\r\n\
          Connection: close\r\n",

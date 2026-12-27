@@ -389,6 +389,7 @@ canvas, img, svg, video {
 
 .btn:hover:not(:disabled) {
   background: var(--ink);
+  border-color: var(--ink);
   color: #FFFFFF;
 }
 
@@ -415,6 +416,8 @@ canvas, img, svg, video {
 }
 
 .btn-ink:active:not(:disabled) {
+  background: var(--ink-strong);
+  color: #FFFFFF;
   box-shadow: var(--shadow-btn-pressed);
   transform: translateY(1px);
 }
@@ -431,6 +434,12 @@ canvas, img, svg, video {
   color: #FFFFFF;
 }
 
+.btn-accent:active:not(:disabled) {
+  background: #9A1616;
+  border-color: #9A1616;
+  color: #FFFFFF;
+}
+
 .btn-soft {
   border: 1px solid var(--border-hair);
   background: var(--bg-surface-warm);
@@ -440,8 +449,8 @@ canvas, img, svg, video {
 
 .btn-soft:hover:not(:disabled) {
   border-color: var(--border-ink);
-  background: var(--bg-surface);
-  color: var(--ink);
+  background: var(--bg-hover);
+  color: var(--ink-strong);
 }
 
 .btn-ghost {
@@ -454,7 +463,7 @@ canvas, img, svg, video {
 .btn-ghost:hover:not(:disabled) {
   border-color: var(--border-hair);
   background: var(--bg-hover);
-  color: var(--ink);
+  color: var(--ink-strong);
 }
 
 .btn-danger-ghost {
@@ -498,6 +507,14 @@ canvas, img, svg, video {
 .btn.active, .btn-soft.active, .btn-ghost.active {
   background: var(--ink);
   border-color: var(--ink);
+  color: #FFFFFF;
+}
+
+.btn.active:hover:not(:disabled),
+.btn-soft.active:hover:not(:disabled),
+.btn-ghost.active:hover:not(:disabled) {
+  background: #3F3F3F;
+  border-color: var(--ink-strong);
   color: #FFFFFF;
 }
 
@@ -678,6 +695,11 @@ canvas, img, svg, video {
   color: #FFFFFF;
 }
 
+.seg-btn.active:hover {
+  background: #3F3F3F;
+  color: #FFFFFF;
+}
+
 /* Badges & Pills */
 .badge {
   display: inline-flex;
@@ -801,6 +823,15 @@ details.studio-details > summary:hover {
   background: var(--bg-hover);
 }
 
+details.studio-details > summary .details-chevron {
+  transition: transform var(--t-fast);
+  flex-shrink: 0;
+}
+
+details.studio-details[open] > summary .details-chevron {
+  transform: rotate(90deg);
+}
+
 details.studio-details::details-content {
   interpolate-size: allow-keywords;
   overflow: clip;
@@ -916,8 +947,8 @@ details.studio-details:not([open])::details-content {
    ========================================================================== */
 
 .media-bin {
-  flex: 1 1 42%;
-  min-height: 160px;
+  flex: 1 1 40%;
+  min-height: 110px;
   display: flex;
   flex-direction: column;
   border-bottom: 1.5px solid var(--border-ink);
@@ -1065,11 +1096,25 @@ details.studio-details:not([open])::details-content {
 
 /* Smart Export Panel */
 .export-panel {
-  flex: 1 1 58%;
-  min-height: 230px;
+  flex: 1 1 60%;
+  min-height: 195px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.ffmpeg-warn-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 9px;
+  border-radius: var(--r-sm);
+  border: 1.5px solid var(--warn);
+  background: var(--warn-soft);
+  color: var(--ink);
+  font-size: 11px;
+  font-weight: 700;
 }
 
 .export-body {
@@ -1122,6 +1167,7 @@ details.studio-details:not([open])::details-content {
 .budget-fill.over { background: var(--accent); }
 
 .toggle-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1135,6 +1181,11 @@ details.studio-details:not([open])::details-content {
 
 .toggle-row:hover {
   border-color: var(--border-ink);
+}
+
+.toggle-row:has(input:focus-visible) .toggle-pill {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .toggle-pill {
@@ -1225,8 +1276,8 @@ details.studio-details:not([open])::details-content {
    ========================================================================== */
 
 .right-top {
-  flex: 1 1 58%;
-  min-height: 180px;
+  flex: 1 1 60%;
+  min-height: 0;
   display: flex;
   flex-direction: column;
   overflow: hidden;
@@ -1234,11 +1285,17 @@ details.studio-details:not([open])::details-content {
 }
 
 .right-bottom {
-  flex: 1 1 42%;
-  min-height: 150px;
+  flex: 0 1 40%;
+  min-height: 120px;
   display: flex;
   flex-direction: column;
   overflow: hidden;
+}
+
+.right-top > *,
+.right-bottom > * {
+  flex: 1 1 auto;
+  min-height: 0;
 }
 
 /* ==========================================================================

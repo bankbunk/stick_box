@@ -207,6 +207,9 @@ function StudioWorkspace() {
   // Global Studio Keyboard Shortcuts
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      // H11: Block ALL workspace shortcuts (including Ctrl+S/N/O/Z/Y/D) whenever any native <dialog> is open
+      if (document.querySelector('dialog[open]')) return;
+
       const target = e.target as HTMLElement | null;
       const isTextField =
         target != null &&
@@ -363,7 +366,7 @@ function StudioWorkspace() {
 
       <aside className="dock-left" aria-label="Media Bin and Export Controls">
         <MediaBin />
-        <ExportPanel />
+        <ExportPanel onOpenFfmpegSettings={() => openSettings('updates')} />
       </aside>
 
       <main className="dock-stage" aria-label="Sticker Canvas Workspace">

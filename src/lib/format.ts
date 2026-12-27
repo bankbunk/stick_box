@@ -119,6 +119,7 @@ export function estimateQualityBudget(
   }
 
   // Bi-directional Auto-Fit mode: targets ~252.5 KiB (safe cap 255.4 KiB)
+  // Thresholds aligned 1:1 with Rust vp9_encoder.rs choose_initial_fps
   const overheadBytes = hasAlpha ? 7200 : 4800;
   const usableBytes = Math.max(16_000, config.targetMaxBytes - overheadBytes);
   const estKbps = Math.round((usableBytes * 8) / dur / 1000);
@@ -127,27 +128,33 @@ export function estimateQualityBudget(
 
   let estFps = 30;
   if (!hasVideo) {
-    estFps = 15; // static/overlay-only sticker needs tiny frame budget -> ultra crisp
-  } else if (effectiveKbps >= 380) {
-    estFps = 30;
-  } else if (effectiveKbps >= 250) {
-    estFps = 24;
-  } else if (effectiveKbps >= 165) {
-    estFps = 20;
-  } else if (effectiveKbps >= 100) {
-    estFps = 15;
-  } else if (effectiveKbps >= 60) {
-    estFps = 12;
+    estFps = 10; // zero-video static/overlay fast path matches vp9_encoder.rs
   } else {
-    estFps = 10;
+    if (effectiveKbps >= 420) {
+      estFps = 30;
+    } else if (effectiveKbps >= 280) {
+      estFps = 24;
+    } else if (effectiveKbps >= 185) {
+      estFps = 20;
+    } else if (effectiveKbps >= 125) {
+      estFps = 15;
+    } else if (effectiveKbps >= 85) {
+      estFps = 12;
+    } else {
+      estFps = 10;
+    }
+    if (dur > 25) estFps = Math.min(estFps, 12);
+    else if (dur > 12) estFps = Math.min(estFps, 15);
+    else if (dur > 6) estFps = Math.min(estFps, 20);
+    else if (dur > 3.5) estFps = Math.min(estFps, 24);
   }
 
   let tier: QualityBudgetEstimate['tier'] = 'crisp';
   let tierLabel = 'Crisp';
-  if (!hasVideo || effectiveKbps >= 360) {
+  if (!hasVideo || effectiveKbps >= 420) {
     tier = 'crisp';
     tierLabel = 'Crisp';
-  } else if (effectiveKbps >= 160) {
+  } else if (effectiveKbps >= 185) {
     tier = 'balanced';
     tierLabel = 'Balanced';
   } else {
@@ -168,6 +175,6 @@ export function estimateQualityBudget(
     fillPct: qualityScorePct,
     hint: hasVideo
       ? `~${estKbps} kbps · Auto ${estFps} fps${hasAlpha ? ' · Alpha' : ''}`
-      : `Transparent Vector/Text · ~20–80 KiB`,
+      : `Transparent Vector/Text · ${estFps} fps · ~20–80 KiB`,
   };
 }

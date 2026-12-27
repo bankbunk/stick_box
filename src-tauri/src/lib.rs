@@ -13,79 +13,31 @@ mod win_native;
 use std::path::PathBuf;
 
 use serde_json::{json, Value};
-use sysinfo::System;
 use tauri::{AppHandle, Emitter, Manager, State, WindowEvent};
 
 use crate::media_server::MediaServer;
 use crate::models::{
-    AppSettings, AppState, CacheStats, ClearCacheResult, ExportJobAck, ExportStickerRequest,
+    AppSettings, AppState, BootstrapPayload, ClearCacheResult, ExportJobAck, ExportStickerRequest,
     FfmpegUpdateInfo, FfmpegUpdateResult, LoadedProject, MediaAsset, MediaKind, PreparePlaybackAck,
     ProjectSummary, SaveProjectRequest, SystemFontInfo, SystemProfile, UpdateInfo,
 };
 use crate::paths::AppPaths;
 
 // ---------------------------------------------------------------------------
-// Wire-format adapters guaranteeing 100% compatibility with src/types.ts
+// Helpers & Wire Adapters
 // ---------------------------------------------------------------------------
 
-fn settings_to_wire(s: &AppSettings) -> Value {
-    json!({
-        "exportDestination": s.export_destination,
-        "customOutputDir": s.custom_output_dir.clone().unwrap_or_default(),
-        "filenameSuffix": s.filename_suffix,
-        "maxProxyCacheMb": s.max_proxy_cache_mb,
-        "maxProxyAgeDays": s.max_proxy_age_days,
-        "defaultAutoFitCapBytes": s.target_max_bytes,
-        "targetMaxBytes": s.target_max_bytes,
-        "sweetSpotMinBytes": s.sweet_spot_min_bytes,
-        "longStickerModeDefault": s.long_sticker_mode,
-        "longStickerMode": s.long_sticker_mode,
-        "patchDurationMs": s.patch_duration_ms,
-        "scalingAlgo": s.scaling_algo,
-        "cpuUsed": s.default_cpu_used,
-        "defaultCpuUsed": s.default_cpu_used,
-        "lastFontFamily": s.last_font_family,
-        "lastFontSize": s.last_font_size,
-        "lastFontWeight": s.last_font_weight,
-        "lastTextColor": s.last_text_color,
-        "checkUpdatesOnStartup": s.auto_check_updates,
-        "autoCheckUpdates": s.auto_check_updates,
-    })
-}
-
-fn system_to_wire(p: &SystemProfile) -> Value {
-    let mut sys = System::new();
-    sys.refresh_memory();
-    let total_ram_gb = ((sys.total_memory() as f64) / (1024.0 * 1024.0 * 1024.0)).round() as u64;
-    json!({
-        "cpuName": p.cpu_name,
-        "physicalCores": p.physical_cores,
-        "logicalCores": p.logical_cores,
-        "totalRamGb": total_ram_gb.max(1),
-        "ffmpegAvailable": p.ffmpeg_path.is_some(),
-        "ffmpegPath": p.ffmpeg_path,
-        "ffmpegVersion": p.ffmpeg_version,
-        "ffprobeAvailable": p.ffprobe_path.is_some(),
-        "ffprobePath": p.ffprobe_path,
-        "ffmpegReady": p.ffmpeg_ready,
-        "portableMode": p.portable_mode,
-        "dataDir": p.data_dir,
-        "exeDir": p.exe_dir,
-        "appVersion": p.app_version,
-    })
-}
-
-fn cache_to_wire(c: &CacheStats) -> Value {
-    json!({
-        "totalBytes": c.total_bytes,
-        "proxyBytes": c.proxy_bytes,
-        "proxyCount": c.proxy_count,
-        "thumbBytes": c.thumb_bytes,
-        "thumbCount": c.thumb_count,
-        "tempBytes": c.temp_bytes,
-        "fileCount": c.total_files,
-        "totalFiles": c.total_files,
-    })
+fn get_or_probe_system(state: &AppState) -> SystemProfile {
+    if let Ok(guard) = state.cached_system.read() {
+        if let Some(ref cached) = *guard {
+            return cached.clone();
+        }
+    }
+    let probed = system::probe_system(&state.paths);
+    if let Ok(mut guard) = state.cached_system.write() {
+        *guard = Some(probed.clone());
+    }
+    probed
 }
 
 fn asset_to_wire(a: &MediaAsset) -> Value {
@@ -123,75 +75,32 @@ fn asset_to_wire(a: &MediaAsset) -> Value {
     })
 }
 
-fn update_info_to_wire(u: &UpdateInfo) -> Value {
-    json!({
-        "currentVersion": u.current_version,
-        "latestVersion": u.latest_version,
-        "hasUpdate": u.update_available,
-        "updateAvailable": u.update_available,
-        "releaseUrl": u.release_url,
-        "releaseNotes": u.release_notes,
-        "updateZipUrl": u.asset_url,
-        "updateZipSize": u.asset_size,
-        "assetUrl": u.asset_url,
-        "assetName": u.asset_name,
-        "assetSize": u.asset_size,
-        "sha256": u.sha256,
-        "checksumsUrl": Value::Null,
-    })
-}
-
-fn ffmpeg_update_info_to_wire(f: &FfmpegUpdateInfo, paths: &AppPaths) -> Value {
-    json!({
-        "installed": f.installed_version.is_some(),
-        "installedVersion": f.installed_version,
-        "installedDate": f.installed_release,
-        "installedRelease": f.installed_release,
-        "latestDate": f.latest_release,
-        "latestName": f.latest_release,
-        "latestRelease": f.latest_release,
-        "assetName": f.asset_name,
-        "assetUrl": f.asset_url,
-        "assetSize": f.asset_size,
-        "hasUpdate": f.update_available,
-        "updateAvailable": f.update_available,
-        "binDir": paths.bin_dir().to_string_lossy().to_string(),
-    })
-}
-
-fn ffmpeg_update_result_to_wire(r: &FfmpegUpdateResult, paths: &AppPaths) -> Value {
-    let sys = system::probe_system(paths);
-    json!({
-        "system": system_to_wire(&sys),
-        "updated": r.updated,
-        "version": r.version,
-        "releaseName": r.release_name,
-        "message": r.message,
-    })
-}
-
 // ---------------------------------------------------------------------------
 // Tauri Commands
 // ---------------------------------------------------------------------------
 
 #[tauri::command]
-fn get_bootstrap(state: State<'_, AppState>) -> Value {
-    let sys = system::probe_system(&state.paths);
+fn get_bootstrap(state: State<'_, AppState>) -> BootstrapPayload {
+    let sys = get_or_probe_system(&state);
     let settings = state
         .settings
         .read()
         .map(|s| s.clone())
         .unwrap_or_default();
     let cache = state.paths.cache_stats();
-    json!({
-        "system": system_to_wire(&sys),
-        "settings": settings_to_wire(&settings),
-        "cache": cache_to_wire(&cache),
-    })
+    BootstrapPayload {
+        system: sys,
+        settings,
+        cache,
+    }
 }
 
+/// C1: Return canonical `AppSettings` directly via Serde (zero duplicate alias keys; `customOutputDir` is `null` when `None`).
 #[tauri::command]
-fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<Value, String> {
+fn update_settings(
+    state: State<'_, AppState>,
+    settings: AppSettings,
+) -> Result<AppSettings, String> {
     let mut normalized = settings;
     if let Some(ref dir) = normalized.custom_output_dir {
         if dir.trim().is_empty() {
@@ -202,17 +111,17 @@ fn update_settings(state: State<'_, AppState>, settings: AppSettings) -> Result<
     if let Ok(mut guard) = state.settings.write() {
         *guard = normalized.clone();
     }
-    Ok(settings_to_wire(&normalized))
+    Ok(normalized)
 }
 
 #[tauri::command]
-fn reset_settings(state: State<'_, AppState>) -> Result<Value, String> {
+fn reset_settings(state: State<'_, AppState>) -> Result<AppSettings, String> {
     let defaults = AppSettings::default();
     state.paths.save_settings(&defaults)?;
     if let Ok(mut guard) = state.settings.write() {
         *guard = defaults.clone();
     }
-    Ok(settings_to_wire(&defaults))
+    Ok(defaults)
 }
 
 #[tauri::command]
@@ -283,6 +192,7 @@ fn load_project(state: State<'_, AppState>, id: String) -> Result<Value, String>
         "summary": loaded.summary,
         "document": loaded.document,
         "mediaAssets": wire_assets,
+        "missingAssets": loaded.missing_assets,
     }))
 }
 
@@ -327,25 +237,29 @@ fn open_file(path: String) -> Result<(), String> {
 #[tauri::command]
 fn confirm_close_app(app: AppHandle, state: State<'_, AppState>) {
     state.cancel_all_exports();
+    // H1: Immediately terminate any running FFmpeg/ffprobe child processes before cleaning temp & exiting
+    state.job_guard.terminate_all();
     state.paths.cleanup_temp();
     app.exit(0);
 }
 
 #[tauri::command]
-async fn check_app_update(state: State<'_, AppState>) -> Result<Value, String> {
-    let info = updater::check_app_update(&state.paths).await?;
-    Ok(update_info_to_wire(&info))
+async fn check_app_update(state: State<'_, AppState>) -> Result<UpdateInfo, String> {
+    updater::check_app_update(&state.paths).await
 }
 
 #[tauri::command]
 async fn install_app_update(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if state.has_active_exports() {
+        return Err("Please wait for or cancel the active sticker export before updating Stick Box.".into());
+    }
+    state.job_guard.terminate_all();
     updater::install_app_update(&app, &state.paths).await
 }
 
 #[tauri::command]
-async fn check_ffmpeg_update(state: State<'_, AppState>) -> Result<Value, String> {
-    let info = updater::check_ffmpeg_update(&state.paths).await?;
-    Ok(ffmpeg_update_info_to_wire(&info, &state.paths))
+async fn check_ffmpeg_update(state: State<'_, AppState>) -> Result<FfmpegUpdateInfo, String> {
+    updater::check_ffmpeg_update(&state.paths).await
 }
 
 #[tauri::command]
@@ -353,9 +267,16 @@ async fn update_ffmpeg(
     app: AppHandle,
     state: State<'_, AppState>,
     force: Option<bool>,
-) -> Result<Value, String> {
+) -> Result<FfmpegUpdateResult, String> {
+    if state.has_active_exports() {
+        return Err("Please wait for or cancel the active sticker export before updating FFmpeg.".into());
+    }
     let res = updater::update_ffmpeg(&app, &state.paths, force.unwrap_or(false)).await?;
-    Ok(ffmpeg_update_result_to_wire(&res, &state.paths))
+    // L2: Invalidate cached SystemProfile so refreshed FFmpeg path/version shows up immediately
+    if let Ok(mut guard) = state.cached_system.write() {
+        *guard = None;
+    }
+    Ok(res)
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +293,6 @@ pub fn run() {
     let max_proxy_bytes = settings.max_proxy_cache_mb * 1024 * 1024;
     let max_age_days = settings.max_proxy_age_days;
 
-    // Background-safe startup prune of stale proxies/thumbs
     let prune_paths = paths.clone();
     std::thread::spawn(move || {
         proxy::prune_media_cache(&prune_paths, max_proxy_bytes, max_age_days);
@@ -395,6 +315,7 @@ pub fn run() {
                         api.prevent_close();
                         let _ = app.emit("close-requested", ());
                     } else {
+                        st.job_guard.terminate_all();
                         st.paths.cleanup_temp();
                     }
                 }

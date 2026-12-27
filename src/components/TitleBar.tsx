@@ -1,5 +1,7 @@
+import { useEffect, useState } from 'react';
 import {
   ArrowDownToLine,
+  Copy,
   FilePlus2,
   FolderKanban,
   FolderPlus,
@@ -38,6 +40,33 @@ export function TitleBar({
     redo,
     pickAndImportMedia,
   } = useEditor();
+
+  const [maximized, setMaximized] = useState(false);
+
+  useEffect(() => {
+    let mounted = true;
+    const sync = () => {
+      bridge.windowControls
+        .isMaximized()
+        .then((val) => {
+          if (mounted) setMaximized(val);
+        })
+        .catch(() => {});
+    };
+    sync();
+    let unlisten: (() => void) | null = null;
+    bridge.windowControls
+      .onResized(sync)
+      .then((u) => {
+        if (mounted) unlisten = u;
+        else u();
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+      if (unlisten) unlisten();
+    };
+  }, []);
 
   return (
     <header className="titlebar dock-titlebar" data-tauri-drag-region>
@@ -198,11 +227,15 @@ export function TitleBar({
           <button
             type="button"
             className="win-btn"
-            onClick={() => bridge.windowControls.toggleMaximize()}
-            aria-label="Maximize"
-            title="Maximize"
+            onClick={() => {
+              void bridge.windowControls.toggleMaximize().then(() =>
+                bridge.windowControls.isMaximized().then(setMaximized).catch(() => {}),
+              );
+            }}
+            aria-label={maximized ? 'Restore Down' : 'Maximize'}
+            title={maximized ? 'Restore Down' : 'Maximize'}
           >
-            <Square size={11} />
+            {maximized ? <Copy size={11} /> : <Square size={11} />}
           </button>
           <button
             type="button"

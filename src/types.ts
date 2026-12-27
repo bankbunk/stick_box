@@ -347,6 +347,7 @@ export interface ExportOverlaySpec {
   pngBase64: string;
   startSec: number;
   endSec: number;
+  behindVideo?: boolean;
 }
 
 export interface ExportEncodingConfig {

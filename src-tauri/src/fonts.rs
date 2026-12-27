@@ -1,10 +1,13 @@
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager};
 
 use crate::models::{AppState, FontsEnrichedEvent, SystemFontInfo};
+
+static TIER2_ENRICH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -231,7 +234,7 @@ fn enumerate_dwrite(full_enrichment: bool) -> Result<Vec<SystemFontInfo>, String
                     styles: vec!["Regular".to_string(), "Bold".to_string()],
                 });
             } else {
-                // Tier-2 (background): exact CSS weights + exact Arabic/Persian cmap check (ا 0x0627 & پ 0x067E)
+                // Tier-2 (background): exact CSS weights + Arabic/Persian cmap check across faces
                 let font_count = family.GetFontCount();
                 let mut weight_set = BTreeSet::new();
                 let mut has_fa = false;
@@ -239,16 +242,22 @@ fn enumerate_dwrite(full_enrichment: bool) -> Result<Vec<SystemFontInfo>, String
                     if let Ok(font) = family.GetFont(j) {
                         let w = (font.GetWeight().0 as u16).clamp(100, 900);
                         weight_set.insert(w);
-                        if j == 0 {
+                        if !has_fa {
                             let has_alef = font
                                 .HasCharacter(0x0627)
                                 .map(|b| b.as_bool())
                                 .unwrap_or(false);
-                            let has_peh = font
-                                .HasCharacter(0x067E)
+                            let has_beh_or_peh = font
+                                .HasCharacter(0x0628)
                                 .map(|b| b.as_bool())
-                                .unwrap_or(false);
-                            has_fa = has_alef && has_peh;
+                                .unwrap_or(false)
+                                || font
+                                    .HasCharacter(0x067E)
+                                    .map(|b| b.as_bool())
+                                    .unwrap_or(false);
+                            if has_alef && has_beh_or_peh {
+                                has_fa = true;
+                            }
                         }
                     }
                 }
@@ -391,7 +400,21 @@ pub async fn list_system_fonts(
 }
 
 fn spawn_tier2_enrichment(app: AppHandle, cache_path: std::path::PathBuf, fp: FontsFingerprint) {
+    if TIER2_ENRICH_IN_FLIGHT
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return;
+    }
     tokio::spawn(async move {
+        struct InFlightReset;
+        impl Drop for InFlightReset {
+            fn drop(&mut self) {
+                TIER2_ENRICH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            }
+        }
+        let _guard = InFlightReset;
+
         let Ok(Ok(enriched)) = tokio::task::spawn_blocking(enumerate_dwrite_families_full).await
         else {
             return;

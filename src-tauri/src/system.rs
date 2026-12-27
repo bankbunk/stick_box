@@ -40,7 +40,8 @@ pub fn inspect_ffmpeg_version(ffmpeg_bin: &Path) -> Option<String> {
 }
 
 pub fn probe_system(paths: &AppPaths) -> SystemProfile {
-    let mut sys = System::new_all();
+    // Targeted CPU-only refresh (avoids enumerating all OS processes/disks/networks via System::new_all)
+    let mut sys = System::new();
     sys.refresh_cpu_all();
 
     let raw_cpu = sys

@@ -1,21 +1,23 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use uuid::Uuid;
 
 use crate::ffmpeg::{
-    extract_single_thumbnail, ffmpeg_command, parse_progress_line, probe_media, resolve_ffmpeg,
-    FfmpegProgressUpdate,
+    extract_single_thumbnail, ffmpeg_command_low_priority, parse_progress_line, probe_media,
+    resolve_ffmpeg, run_guarded_output, FfmpegProgressUpdate,
 };
 use crate::models::{
     AppState, CacheStats, FilmstripInfo, MediaKind, MediaProxyProgressEvent, PreparePlaybackAck,
 };
 use crate::paths::AppPaths;
+use crate::win_native::JobGuard;
 
 pub fn media_cache_key(path: &Path, size_bytes: u64, mtime_ms: u64) -> String {
     let canonical = path.to_string_lossy().to_ascii_lowercase();
@@ -28,11 +30,11 @@ pub fn media_cache_key(path: &Path, size_bytes: u64, mtime_ms: u64) -> String {
 /// Adaptive GOP + CRF tuned from empirical benchmarks on 4634.mp4 (608x1080 10-bit AV1 61.7s -> 2.27s transcode).
 pub fn adaptive_proxy_gop_crf(duration_sec: f64) -> (u32, u8) {
     if duration_sec <= 30.0 {
-        (1, 24) // All-Intra for short clips
+        (1, 24)
     } else if duration_sec <= 180.0 {
-        (5, 22) // Ultra-fast 5-frame GOP (max 4 P-frames decode)
+        (5, 22)
     } else {
-        (10, 23) // Compact 10-frame GOP for long source files
+        (10, 23)
     }
 }
 
@@ -41,12 +43,25 @@ pub fn dense_filmstrip_count(duration_sec: f64) -> u32 {
     raw.clamp(12, 40) as u32
 }
 
+fn unique_tmp_path(dst: &Path, ext: &str) -> PathBuf {
+    let stem = dst
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("media");
+    let uid = &Uuid::new_v4().simple().to_string()[..8];
+    dst.with_file_name(format!("{stem}_{uid}.{ext}.tmp"))
+}
+
 fn emit_proxy_event(app: &AppHandle, evt: MediaProxyProgressEvent) {
     let _ = app.emit("media-proxy-progress", evt);
 }
 
-async fn read_image_dims(paths: &AppPaths, img_path: &Path) -> Option<(u32, u32)> {
-    probe_media(paths, img_path, MediaKind::Image)
+async fn read_image_dims(
+    paths: &AppPaths,
+    img_path: &Path,
+    job_guard: Option<&Arc<JobGuard>>,
+) -> Option<(u32, u32)> {
+    probe_media(paths, img_path, MediaKind::Image, job_guard)
         .await
         .ok()
         .map(|p| (p.width, p.height))
@@ -58,14 +73,15 @@ async fn build_instant_keyframe_filmstrip(
     src: &Path,
     dst: &Path,
     duration_sec: f64,
+    job_guard: &Arc<JobGuard>,
 ) -> Result<FilmstripInfo, String> {
     if let Some(parent) = dst.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
-    // Count keyframes quickly or cap to 24 tiles from keyframes
     let ffprobe = crate::ffmpeg::resolve_ffprobe(paths)?;
-    let kf_out = ffmpeg_command(&ffprobe)
+    let mut kf_cmd = ffmpeg_command_low_priority(&ffprobe);
+    kf_cmd
         .args([
             "-v",
             "error",
@@ -80,8 +96,9 @@ async fn build_instant_keyframe_filmstrip(
         ])
         .arg(src)
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
+        .stderr(Stdio::null());
+
+    let kf_out = run_guarded_output(&mut kf_cmd, Some(job_guard))
         .await
         .map_err(|e| format!("Failed to probe keyframes: {e}"))?;
 
@@ -94,23 +111,37 @@ async fn build_instant_keyframe_filmstrip(
         return Err("Too few keyframes for instant filmstrip".to_string());
     }
 
-    let target_cols = kf_count.min(24);
-    let step = (kf_count as f64 / target_cols as f64).ceil().max(1.0) as u32;
+    // M2: Ensure tile count matches the exact number of selected keyframes (no black padding tiles!)
+    let max_cols = kf_count.min(24);
+    let step = (kf_count as f64 / max_cols as f64).ceil().max(1.0) as u32;
+    let actual_cols = kf_count.div_ceil(step).max(1);
     let vf = if step > 1 {
-        format!("select='not(mod(n\\,{step}))',scale=-2:96:flags=fast_bilinear,tile={target_cols}x1")
+        format!("select='not(mod(n\\,{step}))',scale=-2:96:flags=fast_bilinear,tile={actual_cols}x1")
     } else {
-        format!("scale=-2:96:flags=fast_bilinear,tile={target_cols}x1")
+        format!("scale=-2:96:flags=fast_bilinear,tile={actual_cols}x1")
     };
 
-    let tmp_dst = dst.with_extension("jpg.tmp");
-    let out = ffmpeg_command(ffmpeg)
-        .args(["-y", "-skip_frame", "nokey", "-i"])
+    let tmp_dst = unique_tmp_path(dst, "jpg");
+    let mut cmd = ffmpeg_command_low_priority(ffmpeg);
+    cmd.args(["-y", "-skip_frame", "nokey", "-i"])
         .arg(src)
-        .args(["-vsync", "vfr", "-vf", &vf, "-frames:v", "1", "-q:v", "6", "-f", "image2"])
+        .args([
+            "-vsync",
+            "vfr",
+            "-vf",
+            &vf,
+            "-frames:v",
+            "1",
+            "-q:v",
+            "6",
+            "-f",
+            "image2",
+        ])
         .arg(&tmp_dst)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+
+    let out = run_guarded_output(&mut cmd, Some(job_guard))
         .await
         .map_err(|e| format!("Failed to build instant filmstrip: {e}"))?;
 
@@ -118,20 +149,25 @@ async fn build_instant_keyframe_filmstrip(
         let _ = tokio::fs::remove_file(&tmp_dst).await;
         return Err("Instant keyframe filmstrip failed".to_string());
     }
-    tokio::fs::rename(&tmp_dst, dst)
-        .await
-        .map_err(|e| format!("Rename fast filmstrip failed: {e}"))?;
+    if tokio::fs::rename(&tmp_dst, dst).await.is_err() {
+        let _ = tokio::fs::remove_file(dst).await;
+        tokio::fs::rename(&tmp_dst, dst)
+            .await
+            .map_err(|e| format!("Rename fast filmstrip failed: {e}"))?;
+    }
 
-    let (w, h) = read_image_dims(paths, dst).await.unwrap_or((target_cols * 54, 96));
-    let tile_w = (w / target_cols).max(1);
+    let (w, h) = read_image_dims(paths, dst, Some(job_guard))
+        .await
+        .unwrap_or((actual_cols * 54, 96));
+    let tile_w = (w / actual_cols).max(1);
     Ok(FilmstripInfo {
         sprite_url: String::new(),
-        cols: target_cols,
+        cols: actual_cols,
         rows: 1,
         tile_w,
         tile_h: h.max(1),
-        count: target_cols,
-        interval_sec: (duration_sec / target_cols as f64).max(0.1),
+        count: actual_cols,
+        interval_sec: (duration_sec / actual_cols as f64).max(0.1),
     })
 }
 
@@ -141,24 +177,28 @@ async fn build_dense_filmstrip(
     video_path: &Path,
     dst: &Path,
     duration_sec: f64,
+    job_guard: &Arc<JobGuard>,
 ) -> Result<FilmstripInfo, String> {
     if let Some(parent) = dst.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
     let dur = duration_sec.max(0.5);
     let count = dense_filmstrip_count(dur);
+    // Slightly nudge fps rate up by +0.5% so rounding never falls 1 frame short of `tile={count}x1`
+    let fps_rate = (count as f64 * 1.005) / dur;
     let vf = format!(
-        "fps={count}/{dur:.3},scale=-2:96:flags=fast_bilinear,tile={count}x1"
+        "fps={fps_rate:.5},scale=-2:96:flags=fast_bilinear,tile={count}x1:padding=0"
     );
-    let tmp_dst = dst.with_extension("jpg.tmp");
-    let out = ffmpeg_command(ffmpeg)
-        .args(["-y", "-i"])
+    let tmp_dst = unique_tmp_path(dst, "jpg");
+    let mut cmd = ffmpeg_command_low_priority(ffmpeg);
+    cmd.args(["-y", "-i"])
         .arg(video_path)
         .args(["-vf", &vf, "-frames:v", "1", "-q:v", "6", "-f", "image2"])
         .arg(&tmp_dst)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+
+    let out = run_guarded_output(&mut cmd, Some(job_guard))
         .await
         .map_err(|e| format!("Failed to build dense filmstrip: {e}"))?;
 
@@ -167,11 +207,16 @@ async fn build_dense_filmstrip(
         let err = String::from_utf8_lossy(&out.stderr);
         return Err(format!("Dense filmstrip failed: {}", err.trim()));
     }
-    tokio::fs::rename(&tmp_dst, dst)
-        .await
-        .map_err(|e| format!("Rename dense filmstrip failed: {e}"))?;
+    if tokio::fs::rename(&tmp_dst, dst).await.is_err() {
+        let _ = tokio::fs::remove_file(dst).await;
+        tokio::fs::rename(&tmp_dst, dst)
+            .await
+            .map_err(|e| format!("Rename dense filmstrip failed: {e}"))?;
+    }
 
-    let (w, h) = read_image_dims(paths, dst).await.unwrap_or((count * 54, 96));
+    let (w, h) = read_image_dims(paths, dst, Some(job_guard))
+        .await
+        .unwrap_or((count * 54, 96));
     let tile_w = (w / count).max(1);
     Ok(FilmstripInfo {
         sprite_url: String::new(),
@@ -191,19 +236,19 @@ async fn build_scrub_proxy(
     dst: &Path,
     asset_id: &str,
     duration_sec: f64,
+    job_guard: &Arc<JobGuard>,
 ) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
     }
 
     let (gop, crf) = adaptive_proxy_gop_crf(duration_sec);
-    let tmp_dst = dst.with_extension("mp4.tmp");
-    let _ = tokio::fs::remove_file(&tmp_dst).await;
+    let tmp_dst = unique_tmp_path(dst, "mp4");
 
     let scale_filter =
-        "scale='if(gte(iw,ih),min(720,iw),-2)':'if(gte(iw,ih),-2,min(720,ih))':flags=bilinear";
+        "scale='if(gte(iw,ih),min(720,iw),-2)':'if(gte(iw,ih),-2,min(720,ih))':flags=bilinear,setsar=1";
 
-    let mut cmd = ffmpeg_command(ffmpeg);
+    let mut cmd = ffmpeg_command_low_priority(ffmpeg);
     cmd.args(["-y", "-i"])
         .arg(src)
         .args([
@@ -245,6 +290,10 @@ async fn build_scrub_proxy(
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn proxy encoder: {e}"))?;
+    let pid = child.id();
+    if let Some(p) = pid {
+        job_guard.assign_pid(p);
+    }
 
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
@@ -290,6 +339,9 @@ async fn build_scrub_proxy(
         .wait()
         .await
         .map_err(|e| format!("Proxy process wait failed: {e}"))?;
+    if let Some(p) = pid {
+        job_guard.release_pid(p);
+    }
     let err_log = stderr_task.await.unwrap_or_default();
 
     if !status.success() || !tmp_dst.is_file() {
@@ -306,9 +358,12 @@ async fn build_scrub_proxy(
         return Err(format!("Proxy build failed: {tail}"));
     }
 
-    tokio::fs::rename(&tmp_dst, dst)
-        .await
-        .map_err(|e| format!("Failed to finalize proxy file: {e}"))?;
+    if tokio::fs::rename(&tmp_dst, dst).await.is_err() {
+        let _ = tokio::fs::remove_file(dst).await;
+        tokio::fs::rename(&tmp_dst, dst)
+            .await
+            .map_err(|e| format!("Failed to finalize proxy file: {e}"))?;
+    }
     Ok(())
 }
 
@@ -358,7 +413,7 @@ pub async fn prepare_video_playback(
 
     let warm_strip = if have_strip {
         let count = dense_filmstrip_count(duration_sec);
-        let (w, h) = read_image_dims(&state.paths, &strip_path)
+        let (w, h) = read_image_dims(&state.paths, &strip_path, Some(&state.job_guard))
             .await
             .unwrap_or((count * 54, 96));
         let sid = format!("{asset_id}_strip");
@@ -392,9 +447,23 @@ pub async fn prepare_video_playback(
         });
     }
 
-    // Spawn background pipeline
+    // H4: Deduplicate concurrent builds for the exact same cache_key
+    {
+        if let Ok(mut in_flight) = state.in_flight_proxies.lock() {
+            if !in_flight.insert(cache_key.clone()) {
+                return Ok(PreparePlaybackAck {
+                    asset_id,
+                    status: "building".to_string(),
+                    proxy_url: warm_proxy_url,
+                    filmstrip: warm_strip,
+                });
+            }
+        }
+    }
+
     let paths = state.paths.clone();
     let media_server = state.media_server.clone();
+    let job_guard = state.job_guard.clone();
     let max_proxy_mb = state
         .settings
         .read()
@@ -410,9 +479,27 @@ pub async fn prepare_video_playback(
     let aid_bg = asset_id.clone();
     let app_bg = app.clone();
     let warm_proxy_url_bg = warm_proxy_url.clone();
+    let key_bg = cache_key.clone();
 
-    // Update cached proxy_url in AppState via AppHandle::state when finished
     tokio::spawn(async move {
+        struct InFlightGuard {
+            app: AppHandle,
+            key: String,
+        }
+        impl Drop for InFlightGuard {
+            fn drop(&mut self) {
+                if let Some(st) = self.app.try_state::<AppState>() {
+                    if let Ok(mut set) = st.in_flight_proxies.lock() {
+                        set.remove(&self.key);
+                    }
+                }
+            }
+        }
+        let _flight_guard = InFlightGuard {
+            app: app_bg.clone(),
+            key: key_bg,
+        };
+
         let Ok(ffmpeg) = resolve_ffmpeg(&paths) else {
             emit_proxy_event(
                 &app_bg,
@@ -430,9 +517,15 @@ pub async fn prepare_video_playback(
 
         // Stage 1: Instant keyframe filmstrip (~135ms) while proxy builds
         if !strip_path.is_file() {
-            if let Ok(mut info) =
-                build_instant_keyframe_filmstrip(&paths, &ffmpeg, &src_path, &fast_strip_path, duration_sec)
-                    .await
+            if let Ok(mut info) = build_instant_keyframe_filmstrip(
+                &paths,
+                &ffmpeg,
+                &src_path,
+                &fast_strip_path,
+                duration_sec,
+                &job_guard,
+            )
+            .await
             {
                 let fid = format!("{aid_bg}_faststrip");
                 info.sprite_url =
@@ -454,9 +547,16 @@ pub async fn prepare_video_playback(
         // Stage 2: Adaptive H.264 scrub proxy
         let final_video_path = if needs_proxy {
             if !proxy_path.is_file() {
-                if let Err(err) =
-                    build_scrub_proxy(&app_bg, &ffmpeg, &src_path, &proxy_path, &aid_bg, duration_sec)
-                        .await
+                if let Err(err) = build_scrub_proxy(
+                    &app_bg,
+                    &ffmpeg,
+                    &src_path,
+                    &proxy_path,
+                    &aid_bg,
+                    duration_sec,
+                    &job_guard,
+                )
+                .await
                 {
                     emit_proxy_event(
                         &app_bg,
@@ -484,14 +584,10 @@ pub async fn prepare_video_playback(
             src_url
         };
 
-        // Store proxy_url back into AppState
-        {
-            use tauri::Manager;
-            if let Some(st) = app_bg.try_state::<AppState>() {
-                if let Ok(mut map) = st.assets.write() {
-                    if let Some(a) = map.get_mut(&aid_bg) {
-                        a.proxy_url = Some(final_proxy_url.clone());
-                    }
+        if let Some(st) = app_bg.try_state::<AppState>() {
+            if let Ok(mut map) = st.assets.write() {
+                if let Some(a) = map.get_mut(&aid_bg) {
+                    a.proxy_url = Some(final_proxy_url.clone());
                 }
             }
         }
@@ -511,7 +607,7 @@ pub async fn prepare_video_playback(
         // Stage 3: Dense filmstrip from fast proxy
         let final_strip = if strip_path.is_file() {
             let count = dense_filmstrip_count(duration_sec);
-            let (w, h) = read_image_dims(&paths, &strip_path)
+            let (w, h) = read_image_dims(&paths, &strip_path, Some(&job_guard))
                 .await
                 .unwrap_or((count * 54, 96));
             let sid = format!("{aid_bg}_strip");
@@ -525,8 +621,15 @@ pub async fn prepare_video_playback(
                 interval_sec: (duration_sec / count as f64).max(0.05),
             })
         } else {
-            match build_dense_filmstrip(&paths, &ffmpeg, &final_video_path, &strip_path, duration_sec)
-                .await
+            match build_dense_filmstrip(
+                &paths,
+                &ffmpeg,
+                &final_video_path,
+                &strip_path,
+                duration_sec,
+                &job_guard,
+            )
+            .await
             {
                 Ok(mut info) => {
                     let sid = format!("{aid_bg}_strip");
@@ -550,7 +653,6 @@ pub async fn prepare_video_playback(
             },
         );
 
-        // Background LRU cache pruning
         let _ = tokio::task::spawn_blocking(move || {
             prune_media_cache(&paths, max_proxy_mb * 1024 * 1024, max_age_days)
         })
@@ -592,7 +694,15 @@ pub async fn extract_exact_frame(
         .temp_dir()
         .join(format!("frame_{}.jpg", Uuid::new_v4().simple()));
     let clamped_t = time_sec.max(0.0);
-    extract_single_thumbnail(&ffmpeg, &input, &tmp_jpg, clamped_t, 540).await?;
+    extract_single_thumbnail(
+        &ffmpeg,
+        &input,
+        &tmp_jpg,
+        clamped_t,
+        540,
+        Some(&state.job_guard),
+    )
+    .await?;
 
     let bytes = tokio::fs::read(&tmp_jpg)
         .await
@@ -615,7 +725,6 @@ fn prune_dir_lru(dir: &Path, max_bytes: u64, max_age: Option<Duration>) {
         if !path.is_file() {
             continue;
         }
-        // Always clean up abandoned .tmp files
         if path
             .extension()
             .and_then(|e| e.to_str())
@@ -646,7 +755,6 @@ fn prune_dir_lru(dir: &Path, max_bytes: u64, max_age: Option<Duration>) {
         return;
     }
 
-    // Oldest first
     files.sort_by_key(|(_, _, t)| *t);
     for (path, sz, _) in files {
         if total <= max_bytes {

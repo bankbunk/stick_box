@@ -83,7 +83,8 @@ const TIMELINE_STYLES = `
   flex-shrink: 0;
 }
 .sb-tl-btn:hover:not(:disabled) {
-  background: var(--bg-surface-warm, #FAF8F3);
+  background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
 }
 .sb-tl-btn:active:not(:disabled) {
   transform: translateY(1px);
@@ -95,10 +96,20 @@ const TIMELINE_STYLES = `
 }
 .sb-tl-btn.playing {
   background: var(--accent, #D32F2F);
+  border-color: var(--border-ink, #2D2D2D);
+  color: #FFFFFF;
+}
+.sb-tl-btn.playing:hover:not(:disabled) {
+  background: var(--accent-hover, #B71C1C);
+  border-color: var(--border-ink, #2D2D2D);
   color: #FFFFFF;
 }
 .sb-tl-btn.active {
   background: var(--ink, #2D2D2D);
+  color: #FFFFFF;
+}
+.sb-tl-btn.active:hover:not(:disabled) {
+  background: var(--ink-strong, #1A1A1A);
   color: #FFFFFF;
 }
 .sb-tl-icon-btn {
@@ -121,6 +132,7 @@ const TIMELINE_STYLES = `
 }
 .sb-tl-icon-btn:hover:not(:disabled) {
   background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
 }
 .sb-tl-icon-btn:disabled {
   opacity: 0.4;
@@ -153,11 +165,15 @@ const TIMELINE_STYLES = `
   flex-shrink: 0;
 }
 .sb-tl-shuttle-btn:hover {
-  background: rgba(45,45,45,0.08);
+  background: rgba(45,45,45,0.10);
   color: var(--ink-strong, #1A1A1A);
 }
 .sb-tl-shuttle-btn.on {
   background: var(--ink, #2D2D2D);
+  color: #FFFFFF;
+}
+.sb-tl-shuttle-btn.on:hover {
+  background: var(--ink-strong, #1A1A1A);
   color: #FFFFFF;
 }
 .sb-tl-tc {
@@ -203,10 +219,36 @@ const TIMELINE_STYLES = `
   flex-shrink: 0;
 }
 input[type='range'].studio-range.sb-tl-zoom-range {
-  width: 60px;
-  flex: 0 0 60px;
+  width: 56px;
+  flex: 0 0 56px;
   accent-color: var(--ink, #2D2D2D);
   cursor: pointer;
+}
+@media (max-width: 1220px) {
+  .sb-tl-bar {
+    gap: 4px;
+    padding: 5px 7px;
+  }
+  .sb-tl-divider {
+    display: none;
+  }
+  .sb-tl-btn {
+    padding: 0 6px;
+    gap: 4px;
+    font-size: 10px;
+  }
+  .sb-tl-tc {
+    padding: 0 5px;
+    font-size: 11px;
+  }
+  .sb-tl-shuttle-btn {
+    padding: 0 4px;
+    font-size: 10px;
+  }
+  input[type='range'].studio-range.sb-tl-zoom-range {
+    width: 42px;
+    flex: 0 0 42px;
+  }
 }
 .sb-tl-badge {
   display: inline-flex;
@@ -567,7 +609,21 @@ export function TimelineDock() {
 
   const scrollRef = useRef<HTMLDivElement>(null);
   const labelsScrollRef = useRef<HTMLDivElement>(null);
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const [viewportWidth, setViewportWidth] = useState(760);
+  const [windowHeight, setWindowHeight] = useState(() =>
+    typeof window !== 'undefined' ? window.innerHeight : 940,
+  );
+
+  useEffect(() => {
+    const onWinResize = () => setWindowHeight(window.innerHeight);
+    window.addEventListener('resize', onWinResize);
+    return () => {
+      window.removeEventListener('resize', onWinResize);
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
 
   useEffect(() => {
     const el = scrollRef.current;
@@ -665,6 +721,8 @@ export function TimelineDock() {
     if (e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
+
     const target = e.currentTarget;
     try {
       target.setPointerCapture(e.pointerId);
@@ -679,11 +737,16 @@ export function TimelineDock() {
     const onMove = (ev: PointerEvent) => {
       seekPlayhead(clientXToSec(ev.clientX));
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
     };
+    const onUp = () => {
+      cleanup();
+    };
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -699,6 +762,8 @@ export function TimelineDock() {
     if (!hasVideo || e.button !== 0) return;
     e.preventDefault();
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
+
     const target = e.currentTarget;
     try {
       target.setPointerCapture(e.pointerId);
@@ -718,6 +783,22 @@ export function TimelineDock() {
       setTimeline({ isPlaying: false }, false);
     }
 
+    // M13: recompute layer timing from initial snapshot so dragging short then wide
+    // never permanently stretches custom layer exit times.
+    const syncLayersForDuration = (nextDur: number) => {
+      for (const origL of snap.layers) {
+        if (origL.type === 'video') continue;
+        const wasFullEnd = Math.abs(origL.endSec - origDur) < 0.02;
+        const nextEnd = wasFullEnd ? nextDur : clamp(origL.endSec, 0.05, nextDur);
+        const nextStart = clamp(origL.startSec, 0, Math.max(0, nextEnd - 0.05));
+        updateLayer(
+          origL.id,
+          { startSec: Number(nextStart.toFixed(3)), endSec: Number(nextEnd.toFixed(3)) },
+          false,
+        );
+      }
+    };
+
     const onMove = (ev: PointerEvent) => {
       const deltaSec = (ev.clientX - startX) / pxPerSec;
       changed = true;
@@ -728,27 +809,42 @@ export function TimelineDock() {
         const nextIn = clamp(origIn + deltaSec, 0, maxIn);
         setTimeline({ inSec: Number(nextIn.toFixed(3)), playheadSec: Number(nextIn.toFixed(3)) }, false);
       } else if (mode === 'right') {
-        const nextOut = clamp(origOut + deltaSec, origIn + 0.5 * speed, totalSec);
-        const nextDur = clamp((nextOut - origIn) / speed, 0.5, maxStickerDur);
+        // H5: guarantee min <= max and respect available (totalSec - origIn) / speed
+        const minOut = Math.min(totalSec, origIn + 0.5 * speed);
+        const nextOut = clamp(origOut + deltaSec, minOut, totalSec);
+        const maxPlayableDur = Math.max(0.5, (totalSec - origIn) / speed);
+        const upperDur = Math.min(maxStickerDur, maxPlayableDur);
+        const nextDur = clamp((nextOut - origIn) / speed, 0.5, Math.max(0.5, upperDur));
         setDurationSec(nextDur, false);
+        syncLayersForDuration(nextDur);
         setTimeline({ playheadSec: clamp(origIn + nextDur * speed, 0, totalSec) }, false);
       } else if (mode === 'left') {
-        const minIn = Math.max(0, origOut - maxStickerDur * speed);
-        const maxIn = Math.max(0, origOut - 0.5 * speed);
-        const nextIn = clamp(origIn + deltaSec, minIn, maxIn);
-        const nextDur = clamp((origOut - nextIn) / speed, 0.5, maxStickerDur);
+        const rawMinIn = Math.max(0, origOut - maxStickerDur * speed);
+        const rawMaxIn = Math.max(0, origOut - 0.5 * speed);
+        const safeMinIn = Math.min(rawMinIn, rawMaxIn);
+        const nextIn = clamp(origIn + deltaSec, safeMinIn, rawMaxIn);
+        const maxPlayableDur = Math.max(0.5, (totalSec - nextIn) / speed);
+        const upperDur = Math.min(maxStickerDur, maxPlayableDur);
+        const nextDur = clamp((origOut - nextIn) / speed, 0.5, Math.max(0.5, upperDur));
         setTimeline({ inSec: Number(nextIn.toFixed(3)), playheadSec: Number(nextIn.toFixed(3)) }, false);
         setDurationSec(nextDur, false);
+        syncLayersForDuration(nextDur);
       }
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
       if (changed) commitSnapshot(snap);
     };
 
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -765,6 +861,7 @@ export function TimelineDock() {
     if (e.button !== 0 || layer.locked) return;
     e.preventDefault();
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
     selectLayer(layer.id);
 
     const target = e.currentTarget;
@@ -806,13 +903,19 @@ export function TimelineDock() {
       }
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
       if (changed) commitSnapshot(snap);
     };
 
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);
@@ -843,8 +946,10 @@ export function TimelineDock() {
   const inPx = secToPx(inSec);
   const outPx = secToPx(outSec);
 
+  const desiredExpandedHeight = Math.min(310, 178 + Math.max(1, overlayLayers.length) * 29 + 14);
+  const maxResponsiveHeight = Math.max(178, Math.floor(windowHeight * 0.34));
   const dockHeight = timeline.showLayerTracks
-    ? Math.min(310, 178 + Math.max(1, overlayLayers.length) * 29 + 14)
+    ? Math.min(desiredExpandedHeight, maxResponsiveHeight)
     : 178;
 
   return (

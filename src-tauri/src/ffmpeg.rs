@@ -1,5 +1,6 @@
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::Arc;
 use std::time::UNIX_EPOCH;
 
 use serde::Deserialize;
@@ -11,18 +12,38 @@ use crate::models::{
 };
 use crate::paths::AppPaths;
 use crate::proxy::media_cache_key;
-
-#[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::win_native::{
+    configure_tokio_hidden_command, configure_tokio_hidden_command_low_priority, JobGuard,
+};
 
 pub fn ffmpeg_command(bin: &Path) -> Command {
     let mut cmd = Command::new(bin);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    configure_tokio_hidden_command(&mut cmd);
     cmd.stdin(Stdio::null());
     cmd
+}
+
+pub fn ffmpeg_command_low_priority(bin: &Path) -> Command {
+    let mut cmd = Command::new(bin);
+    configure_tokio_hidden_command_low_priority(&mut cmd);
+    cmd.stdin(Stdio::null());
+    cmd
+}
+
+pub async fn run_guarded_output(
+    cmd: &mut Command,
+    job_guard: Option<&Arc<JobGuard>>,
+) -> Result<std::process::Output, std::io::Error> {
+    let child = cmd.spawn()?;
+    let pid = child.id();
+    if let (Some(g), Some(p)) = (job_guard, pid) {
+        g.assign_pid(p);
+    }
+    let out = child.wait_with_output().await;
+    if let (Some(g), Some(p)) = (job_guard, pid) {
+        g.release_pid(p);
+    }
+    out
 }
 
 pub fn resolve_ffmpeg(paths: &AppPaths) -> Result<PathBuf, String> {
@@ -51,7 +72,6 @@ pub async fn probe_ffmpeg_version(ffmpeg_path: &Path) -> Option<String> {
     }
     let text = String::from_utf8_lossy(&out.stdout);
     let first = text.lines().next()?.trim();
-    // "ffmpeg version 8.0-full_build-www.gyan.dev Copyright ..."
     let ver = first
         .strip_prefix("ffmpeg version ")
         .unwrap_or(first)
@@ -83,16 +103,32 @@ struct FfprobeOutput {
 }
 
 #[derive(Debug, Deserialize)]
+struct FfprobeDisposition {
+    #[serde(default)]
+    attached_pic: i32,
+}
+
+#[derive(Debug, Deserialize)]
+struct FfprobeSideData {
+    #[serde(default)]
+    rotation: Option<f64>,
+}
+
+#[derive(Debug, Deserialize)]
 struct FfprobeStream {
     codec_type: Option<String>,
     codec_name: Option<String>,
     width: Option<u32>,
     height: Option<u32>,
+    sample_aspect_ratio: Option<String>,
     pix_fmt: Option<String>,
     r_frame_rate: Option<String>,
     avg_frame_rate: Option<String>,
     duration: Option<String>,
     nb_frames: Option<String>,
+    disposition: Option<FfprobeDisposition>,
+    #[serde(default)]
+    side_data_list: Vec<FfprobeSideData>,
     tags: Option<std::collections::HashMap<String, String>>,
 }
 
@@ -128,6 +164,77 @@ pub fn parse_rational_fps(s: &str) -> Option<f64> {
     }
 }
 
+pub fn parse_sar_ratio(s: &str) -> Option<f64> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "0:1" || trimmed == "N/A" || trimmed == "1:1" {
+        return None;
+    }
+    let (num_s, den_s) = trimmed.split_once(':')?;
+    let num: f64 = num_s.parse().ok()?;
+    let den: f64 = den_s.parse().ok()?;
+    if num > 0.0 && den > 0.0 {
+        let r = num / den;
+        if (r - 1.0).abs() > 0.01 && r.is_finite() && r > 0.1 && r < 10.0 {
+            return Some(r);
+        }
+    }
+    None
+}
+
+/// Computes display (width, height) after applying non-square SAR and 90°/270° DisplayMatrix rotation.
+pub fn compute_display_dimensions(
+    coded_w: u32,
+    coded_h: u32,
+    sar: Option<&str>,
+    rotation_deg: f64,
+) -> (u32, u32) {
+    let mut w = coded_w.max(1);
+    let mut h = coded_h.max(1);
+    if let Some(ratio) = sar.and_then(parse_sar_ratio) {
+        w = ((w as f64) * ratio).round().max(2.0) as u32;
+        if w % 2 != 0 {
+            w += 1;
+        }
+    }
+    let rot_norm = (rotation_deg.round().abs() as i32) % 180;
+    if rot_norm == 90 {
+        std::mem::swap(&mut w, &mut h);
+    }
+    (w, h)
+}
+
+fn stream_rotation_deg(s: &FfprobeStream) -> f64 {
+    for sd in &s.side_data_list {
+        if let Some(rot) = sd.rotation {
+            if rot.is_finite() && rot.abs() > 0.01 {
+                return rot;
+            }
+        }
+    }
+    if let Some(tags) = &s.tags {
+        for (k, v) in tags {
+            if k.eq_ignore_ascii_case("rotate") {
+                if let Ok(rot) = v.trim().parse::<f64>() {
+                    if rot.is_finite() {
+                        return rot;
+                    }
+                }
+            }
+        }
+    }
+    0.0
+}
+
+fn select_primary_video_stream(streams: &[FfprobeStream]) -> Option<&FfprobeStream> {
+    streams
+        .iter()
+        .find(|s| {
+            s.codec_type.as_deref() == Some("video")
+                && s.disposition.as_ref().map(|d| d.attached_pic).unwrap_or(0) != 1
+        })
+        .or_else(|| streams.iter().find(|s| s.codec_type.as_deref() == Some("video")))
+}
+
 pub fn pix_fmt_has_alpha(pix_fmt: &str) -> bool {
     let pf = pix_fmt.to_ascii_lowercase();
     pf.starts_with("yuva")
@@ -146,14 +253,21 @@ pub fn should_build_scrub_proxy(
     width: u32,
     height: u32,
     avg_gop_frames: Option<f64>,
+    has_alpha: bool,
 ) -> bool {
-    let is_h264 = codec
-        .map(|c| c.eq_ignore_ascii_case("h264"))
-        .unwrap_or(false);
+    let codec_lc = codec.map(|c| c.to_ascii_lowercase()).unwrap_or_default();
+    let max_dim = width.max(height);
+
+    // Alpha WebM (VP8/VP9 with alpha_mode=1 / yuva420p) plays natively in Chromium WebView2
+    // with transparency intact — avoid opaque H.264 proxy that strips alpha in preview!
+    if has_alpha && matches!(codec_lc.as_str(), "vp8" | "vp9") && max_dim <= 1080 {
+        return false;
+    }
+
+    let is_h264 = codec_lc == "h264";
     let is_8bit_420 = pix_fmt
         .map(|p| matches!(p.to_ascii_lowercase().as_str(), "yuv420p" | "yuvj420p"))
         .unwrap_or(false);
-    let max_dim = width.max(height);
     if !is_h264 || !is_8bit_420 || max_dim > 1920 {
         return true;
     }
@@ -163,29 +277,32 @@ pub fn should_build_scrub_proxy(
     }
 }
 
-async fn estimate_h264_gop(ffprobe: &Path, path: &Path, fps: f64) -> Option<f64> {
-    // Fast bounded check over the first 15 seconds of stream packets
-    let out = ffmpeg_command(ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-read_intervals",
-            "%+15",
-            "-skip_frame",
-            "nokey",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "frame=pts_time",
-            "-of",
-            "csv=p=0",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()
-        .await
-        .ok()?;
+async fn estimate_h264_gop(
+    ffprobe: &Path,
+    path: &Path,
+    fps: f64,
+    job_guard: Option<&Arc<JobGuard>>,
+) -> Option<f64> {
+    let mut cmd = ffmpeg_command_low_priority(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-read_intervals",
+        "%+15",
+        "-skip_frame",
+        "nokey",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "frame=pts_time",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    let out = run_guarded_output(&mut cmd, job_guard).await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -210,21 +327,59 @@ async fn estimate_h264_gop(ffprobe: &Path, path: &Path, fps: f64) -> Option<f64>
     }
 }
 
-pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Result<MediaProbe, String> {
+async fn count_packets_fallback(
+    ffprobe: &Path,
+    path: &Path,
+    job_guard: Option<&Arc<JobGuard>>,
+) -> Option<u64> {
+    let mut cmd = ffmpeg_command_low_priority(ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-count_packets",
+        "-select_streams",
+        "v:0",
+        "-show_entries",
+        "stream=nb_read_packets",
+        "-of",
+        "csv=p=0",
+    ])
+    .arg(path)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::null());
+
+    let out = run_guarded_output(&mut cmd, job_guard).await.ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout)
+        .trim()
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+}
+
+pub async fn probe_media(
+    paths: &AppPaths,
+    path: &Path,
+    kind: MediaKind,
+    job_guard: Option<&Arc<JobGuard>>,
+) -> Result<MediaProbe, String> {
     let ffprobe = resolve_ffprobe(paths)?;
-    let out = ffmpeg_command(&ffprobe)
-        .args([
-            "-v",
-            "error",
-            "-print_format",
-            "json",
-            "-show_format",
-            "-show_streams",
-        ])
-        .arg(path)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
+    let mut cmd = ffmpeg_command(&ffprobe);
+    cmd.args([
+        "-v",
+        "error",
+        "-print_format",
+        "json",
+        "-show_format",
+        "-show_streams",
+    ])
+    .arg(path)
+    .stdout(Stdio::piped())
+    .stderr(Stdio::piped());
+
+    let out = run_guarded_output(&mut cmd, job_guard)
         .await
         .map_err(|e| format!("Failed to spawn ffprobe: {e}"))?;
 
@@ -236,14 +391,19 @@ pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Resu
     let parsed: FfprobeOutput = serde_json::from_slice(&out.stdout)
         .map_err(|e| format!("Failed to parse ffprobe JSON: {e}"))?;
 
-    let vstream = parsed
-        .streams
-        .iter()
-        .find(|s| s.codec_type.as_deref() == Some("video"))
+    let vstream = select_primary_video_stream(&parsed.streams)
         .ok_or_else(|| format!("No video/image stream found in {}", path.display()))?;
 
-    let width = vstream.width.unwrap_or(512);
-    let height = vstream.height.unwrap_or(512);
+    let coded_w = vstream.width.unwrap_or(512);
+    let coded_h = vstream.height.unwrap_or(512);
+    let rotation_deg = stream_rotation_deg(vstream);
+    let (width, height) = compute_display_dimensions(
+        coded_w,
+        coded_h,
+        vstream.sample_aspect_ratio.as_deref(),
+        rotation_deg,
+    );
+
     let codec = vstream.codec_name.clone();
     let pix_fmt = vstream.pix_fmt.clone();
 
@@ -274,7 +434,20 @@ pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Resu
         });
     }
 
-    let duration_sec = vstream
+    let fps = vstream
+        .avg_frame_rate
+        .as_deref()
+        .and_then(parse_rational_fps)
+        .or_else(|| vstream.r_frame_rate.as_deref().and_then(parse_rational_fps))
+        .unwrap_or(30.0);
+
+    let mut frame_count = vstream
+        .nb_frames
+        .as_deref()
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0);
+
+    let mut duration_sec = vstream
         .duration
         .as_deref()
         .and_then(|s| s.parse::<f64>().ok())
@@ -288,18 +461,21 @@ pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Resu
                 .filter(|d| d.is_finite() && *d > 0.0)
         });
 
-    let fps = vstream
-        .avg_frame_rate
-        .as_deref()
-        .and_then(parse_rational_fps)
-        .or_else(|| vstream.r_frame_rate.as_deref().and_then(parse_rational_fps))
-        .unwrap_or(30.0);
-
-    let frame_count = vstream
-        .nb_frames
-        .as_deref()
-        .and_then(|s| s.parse::<u64>().ok())
-        .or_else(|| duration_sec.map(|d| (d * fps).round().max(1.0) as u64));
+    // M3: Fallback duration for GIFs / headerless videos
+    if duration_sec.is_none() {
+        if frame_count.is_none() {
+            frame_count = count_packets_fallback(&ffprobe, path, job_guard).await;
+        }
+        if let Some(fc) = frame_count {
+            let computed = (fc as f64) / fps.max(1.0);
+            if computed.is_finite() && computed > 0.0 {
+                duration_sec = Some(computed);
+            }
+        }
+    }
+    if frame_count.is_none() {
+        frame_count = duration_sec.map(|d| (d * fps).round().max(1.0) as u64);
+    }
 
     let maybe_fast_h264 = codec
         .as_deref()
@@ -312,7 +488,7 @@ pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Resu
         && width.max(height) <= 1920;
 
     let avg_gop_frames = if maybe_fast_h264 {
-        estimate_h264_gop(&ffprobe, path, fps).await
+        estimate_h264_gop(&ffprobe, path, fps, job_guard).await
     } else {
         None
     };
@@ -323,6 +499,7 @@ pub async fn probe_media(paths: &AppPaths, path: &Path, kind: MediaKind) -> Resu
         width,
         height,
         avg_gop_frames,
+        has_alpha,
     );
 
     Ok(MediaProbe {
@@ -345,6 +522,7 @@ pub async fn extract_single_thumbnail(
     dst: &Path,
     time_sec: f64,
     max_dim: u32,
+    job_guard: Option<&Arc<JobGuard>>,
 ) -> Result<(), String> {
     if let Some(parent) = dst.parent() {
         let _ = tokio::fs::create_dir_all(parent).await;
@@ -352,19 +530,19 @@ pub async fn extract_single_thumbnail(
     let scale = format!(
         "scale='if(gte(iw,ih),min({max_dim},iw),-2)':'if(gte(iw,ih),-2,min({max_dim},ih))':flags=fast_bilinear"
     );
-    let mut cmd = ffmpeg_command(ffmpeg);
+    let mut cmd = ffmpeg_command_low_priority(ffmpeg);
     cmd.arg("-y");
     if time_sec > 0.001 {
         cmd.args(["-ss", &format!("{time_sec:.3}")]);
     }
-    let out = cmd
-        .arg("-i")
+    cmd.arg("-i")
         .arg(src)
         .args(["-frames:v", "1", "-vf", &scale, "-q:v", "4"])
         .arg(dst)
         .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
+        .stderr(Stdio::piped());
+
+    let out = run_guarded_output(&mut cmd, job_guard)
         .await
         .map_err(|e| format!("Failed to spawn ffmpeg thumbnail: {e}"))?;
 
@@ -397,7 +575,6 @@ pub fn parse_progress_line(line: &str, acc: &mut FfmpegProgressUpdate) -> bool {
             false
         }
         "out_time_ms" => {
-            // Note: FFmpeg's out_time_ms is actually microseconds in many builds; prefer out_time_us if already set
             if acc.out_time_sec.is_none() {
                 if let Ok(us) = v.trim().parse::<i64>() {
                     if us >= 0 {
@@ -439,6 +616,7 @@ pub async fn import_media_paths(
     raw_paths: Vec<String>,
 ) -> Result<Vec<MediaAsset>, String> {
     let mut imported = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
     let ffmpeg_opt = state.paths.find_binary("ffmpeg");
 
     for raw in raw_paths {
@@ -454,7 +632,13 @@ pub async fn import_media_paths(
             continue;
         };
 
-        let (size_bytes, mtime_ms) = file_size_and_mtime_ms(&p)?;
+        let (size_bytes, mtime_ms) = match file_size_and_mtime_ms(&p) {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
         let file_name = p
             .file_name()
             .and_then(|n| n.to_str())
@@ -472,11 +656,18 @@ pub async fn import_media_paths(
             continue;
         }
 
-        let probe = probe_media(&state.paths, &p, kind).await?;
+        // M4: Skip individual unreadable/corrupt files without aborting the entire batch
+        let probe = match probe_media(&state.paths, &p, kind, Some(&state.job_guard)).await {
+            Ok(pr) => pr,
+            Err(e) => {
+                errors.push(e);
+                continue;
+            }
+        };
+
         let id = format!("ast_{}", &Uuid::new_v4().simple().to_string()[..10]);
         let mime = mime_for_path(&p);
         let src_url = state.media_server.register_file(&id, p.clone(), mime);
-
         let cache_key = media_cache_key(&p, size_bytes, mtime_ms);
 
         let thumb_url = match kind {
@@ -490,9 +681,16 @@ pub async fn import_media_paths(
                         .duration_sec
                         .map(|d| (d * 0.1).min(1.0))
                         .unwrap_or(0.0);
-                    extract_single_thumbnail(ffmpeg, &p, &thumb_path, seek_t, 240)
-                        .await
-                        .is_ok()
+                    extract_single_thumbnail(
+                        ffmpeg,
+                        &p,
+                        &thumb_path,
+                        seek_t,
+                        240,
+                        Some(&state.job_guard),
+                    )
+                    .await
+                    .is_ok()
                 } else {
                     false
                 };
@@ -509,7 +707,6 @@ pub async fn import_media_paths(
             }
         };
 
-        // Check if cached scrub proxy already exists on disk
         let proxy_url = if kind == MediaKind::Video {
             if !probe.needs_proxy {
                 Some(src_url.clone())
@@ -558,6 +755,9 @@ pub async fn import_media_paths(
         imported.push(asset);
     }
 
+    if imported.is_empty() && !errors.is_empty() {
+        return Err(errors.join(" | "));
+    }
     Ok(imported)
 }
 
@@ -575,6 +775,55 @@ mod tests {
     }
 
     #[test]
+    fn test_display_dimensions_rotation_and_sar() {
+        // C3: Vertical phone video coded as 1920x1080 with -90° DisplayMatrix rotation -> 1080x1920
+        assert_eq!(compute_display_dimensions(1920, 1080, Some("1:1"), -90.0), (1080, 1920));
+        assert_eq!(compute_display_dimensions(1920, 1080, None, 270.0), (1080, 1920));
+        assert_eq!(compute_display_dimensions(1920, 1080, None, 180.0), (1920, 1080));
+        // Anamorphic SAR 4:3 on 720x480 -> 960x480
+        assert_eq!(compute_display_dimensions(720, 480, Some("4:3"), 0.0), (960, 480));
+    }
+
+    #[test]
+    fn test_select_primary_video_stream_skips_attached_pic() {
+        let streams = vec![
+            FfprobeStream {
+                codec_type: Some("video".into()),
+                codec_name: Some("mjpeg".into()),
+                width: Some(300),
+                height: Some(300),
+                sample_aspect_ratio: None,
+                pix_fmt: Some("yuvj420p".into()),
+                r_frame_rate: None,
+                avg_frame_rate: None,
+                duration: None,
+                nb_frames: None,
+                disposition: Some(FfprobeDisposition { attached_pic: 1 }),
+                side_data_list: vec![],
+                tags: None,
+            },
+            FfprobeStream {
+                codec_type: Some("video".into()),
+                codec_name: Some("h264".into()),
+                width: Some(1920),
+                height: Some(1080),
+                sample_aspect_ratio: None,
+                pix_fmt: Some("yuv420p".into()),
+                r_frame_rate: None,
+                avg_frame_rate: None,
+                duration: None,
+                nb_frames: None,
+                disposition: Some(FfprobeDisposition { attached_pic: 0 }),
+                side_data_list: vec![FfprobeSideData { rotation: Some(-90.0) }],
+                tags: None,
+            },
+        ];
+        let picked = select_primary_video_stream(&streams).unwrap();
+        assert_eq!(picked.codec_name.as_deref(), Some("h264"));
+        assert_eq!(stream_rotation_deg(picked), -90.0);
+    }
+
+    #[test]
     fn test_should_build_scrub_proxy() {
         // 4634.mp4: 10-bit AV1 -> MUST build proxy
         assert!(should_build_scrub_proxy(
@@ -582,7 +831,8 @@ mod tests {
             Some("yuv420p10le"),
             608,
             1080,
-            None
+            None,
+            false
         ));
         // Short-GOP 8-bit H.264 720p -> skip proxy
         assert!(!should_build_scrub_proxy(
@@ -590,7 +840,8 @@ mod tests {
             Some("yuv420p"),
             1280,
             720,
-            Some(10.0)
+            Some(10.0),
+            false
         ));
         // Long-GOP 8-bit H.264 -> build proxy
         assert!(should_build_scrub_proxy(
@@ -598,7 +849,8 @@ mod tests {
             Some("yuv420p"),
             1280,
             720,
-            Some(120.0)
+            Some(120.0),
+            false
         ));
         // 4K H.264 -> build proxy
         assert!(should_build_scrub_proxy(
@@ -606,7 +858,17 @@ mod tests {
             Some("yuv420p"),
             3840,
             2160,
-            Some(5.0)
+            Some(5.0),
+            false
+        ));
+        // M3: Alpha VP9 WebM sticker <=1080p -> skip opaque H.264 proxy to preserve alpha in preview
+        assert!(!should_build_scrub_proxy(
+            Some("vp9"),
+            Some("yuva420p"),
+            512,
+            512,
+            None,
+            true
         ));
     }
 

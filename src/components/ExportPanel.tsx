@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronRight,
   Eye,
@@ -9,12 +10,17 @@ import {
 } from 'lucide-react';
 import { estimateQualityBudget, formatKiB } from '../lib/format';
 import { useEditor } from '../lib/store';
-import type { ScalingAlgo } from '../types';
+import { CANVAS_SIZE, type ScalingAlgo, type VideoLayer } from '../types';
 import { StudioStepper } from './StudioStepper';
 
-export function ExportPanel() {
+interface ExportPanelProps {
+  onOpenFfmpegSettings?: () => void;
+}
+
+export function ExportPanel({ onOpenFfmpegSettings }: ExportPanelProps) {
   const {
     state,
+    system,
     activeVideoAsset,
     setDurationSec,
     setExportConfig,
@@ -25,19 +31,31 @@ export function ExportPanel() {
 
   const { exportConfig, timeline, canvasBg, exportActive, exportProgress, lastExport } = state;
 
-  const hasVideo = Boolean(
-    activeVideoAsset && state.layers.some((l) => l.type === 'video' && l.visible),
-  );
-  const videoLayer = state.layers.find((l) => l.type === 'video' && l.visible);
+  const videoLayer = state.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
+  const hasVideo = Boolean(activeVideoAsset && videoLayer);
+  const videoHasTransparentEdges = (() => {
+    if (!videoLayer || !activeVideoAsset) return false;
+    if (videoLayer.maskKind !== 'none') return true;
+    if (videoLayer.opacity < 0.999) return true;
+    if (Math.abs(((videoLayer.rotationDeg % 360) + 360) % 360) > 0.01) return true;
+    const vw = Math.max(1, activeVideoAsset.width);
+    const vh = Math.max(1, activeVideoAsset.height);
+    const baseScale = Math.max(CANVAS_SIZE / vw, CANVAS_SIZE / vh);
+    const sw = vw * baseScale * videoLayer.zoom;
+    const sh = vh * baseScale * videoLayer.zoom;
+    const left = CANVAS_SIZE / 2 + videoLayer.panX - sw / 2;
+    const top = CANVAS_SIZE / 2 + videoLayer.panY - sh / 2;
+    return left > 0.5 || left + sw < CANVAS_SIZE - 0.5 || top > 0.5 || top + sh < CANVAS_SIZE - 0.5;
+  })();
+
   const hasAlpha =
     canvasBg.mode === 'transparent' &&
-    (!hasVideo ||
-      (videoLayer?.type === 'video' && videoLayer.maskKind !== 'none') ||
-      Boolean(activeVideoAsset?.hasAlpha));
+    (!hasVideo || videoHasTransparentEdges || Boolean(activeVideoAsset?.hasAlpha));
 
   const budget = estimateQualityBudget(timeline.durationSec, exportConfig, hasAlpha, hasVideo);
   const maxDuration = exportConfig.longStickerMode ? 60 : 3;
   const isLongClip = timeline.durationSec > 3.0;
+  const ffmpegMissing = system !== null && !system.ffmpegReady;
 
   return (
     <section className="export-panel" aria-label="Export Configuration">
@@ -51,6 +69,24 @@ export function ExportPanel() {
       </div>
 
       <div className="export-body scroller">
+        {ffmpegMissing && (
+          <div className="ffmpeg-warn-banner" role="alert">
+            <span className="row" style={{ gap: 5 }}>
+              <AlertTriangle size={14} color="var(--warn)" />
+              <span>FFmpeg not installed</span>
+            </span>
+            {onOpenFfmpegSettings && (
+              <button
+                type="button"
+                className="btn btn-xs btn-ink"
+                onClick={onOpenFfmpegSettings}
+              >
+                Install
+              </button>
+            )}
+          </div>
+        )}
+
         {/* Live Smart Quality Budget Card */}
         <div className="autofit-card">
           <div className="row-between">
@@ -141,7 +177,7 @@ export function ExportPanel() {
               <SlidersHorizontal size={12} />
               <span>Advanced Overrides</span>
             </span>
-            <ChevronRight size={13} />
+            <ChevronRight size={13} className="details-chevron" />
           </summary>
           <div className="studio-details-body">
             <div className="stack-xs">
@@ -326,6 +362,8 @@ export function ExportPanel() {
           <button
             type="button"
             className="btn btn-ink btn-cta-generate"
+            disabled={ffmpegMissing}
+            title={ffmpegMissing ? 'Install FFmpeg in Settings → Updates & System to export' : undefined}
             onClick={startExport}
           >
             <Film size={15} />

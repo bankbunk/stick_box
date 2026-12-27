@@ -37,7 +37,9 @@ import {
   getClipTimeSec,
   getFreehandLocalBounds,
   getLayerBounds,
+  getSourceDimensions,
   hitTestOverlayLayers,
+  hitTestVideoLayer,
   isLayerActiveAtTime,
   renderCompositeFrame,
   renderProjectPreviewPng,
@@ -208,6 +210,26 @@ function computeSnap(
   return { cx: nextCx, cy: nextCy, guides };
 }
 
+function safeSetPointerCapture(el: Element | null, pointerId: number): void {
+  if (!el) return;
+  try {
+    el.setPointerCapture(pointerId);
+  } catch {
+    // ignore synthetic/headless pointer capture errors
+  }
+}
+
+function safeReleasePointerCapture(el: Element | null, pointerId: number): void {
+  if (!el) return;
+  try {
+    if (el.hasPointerCapture(pointerId)) {
+      el.releasePointerCapture(pointerId);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export function StageCanvas() {
   const {
     state,
@@ -239,6 +261,10 @@ export function StageCanvas() {
 
   const imageCacheRef = useRef<ImageCache>(new ImageCache());
   const fallbackImgRef = useRef<HTMLImageElement | null>(null);
+  const lastVideoFrameCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const hasDecodedVideoFrameRef = useRef(false);
+  const initialSeekDoneRef = useRef(false);
+  const lastSeekTargetRef = useRef<number | null>(null);
   const [videoReady, setVideoReady] = useState(false);
   const [renderTick, setRenderTick] = useState(0);
   const [viewportSize, setViewportSize] = useState({ w: 620, h: 560 });
@@ -256,12 +282,14 @@ export function StageCanvas() {
 
   const editingSnapshotRef = useRef<EditorSnapshot | null>(null);
   const editingOrigTextRef = useRef<string>('');
+  const editingIsNewRef = useRef<boolean>(false);
   const dragRef = useRef<ActiveDrag | null>(null);
   const pendingSeekRef = useRef<number | null>(null);
-  const pendingImageAddRef = useRef<Set<string> | null>(null);
 
   const stateRef = useRef(state);
   stateRef.current = state;
+  const isPlayingRef = useRef(state.timeline.isPlaying);
+  isPlayingRef.current = state.timeline.isPlaying;
   const videoReadyRef = useRef(videoReady);
   videoReadyRef.current = videoReady;
   const activeVideoAssetRef = useRef(activeVideoAsset);
@@ -278,21 +306,94 @@ export function StageCanvas() {
     [state.layers],
   );
 
+  const activeAssetId = activeVideoAsset?.id ?? null;
+  const activeAssetThumbUrl = activeVideoAsset?.thumbUrl ?? null;
+  const activeAssetProxyStatus = activeVideoAsset?.proxyStatus ?? 'none';
+
   const videoSourceUrl =
     activeVideoAsset?.proxyUrl ||
     (activeVideoAsset?.proxyStatus === 'building' ? null : activeVideoAsset?.srcUrl || null);
 
+  // Capture last valid decoded <video> frame at its exact natural resolution so seeking never flickers/jumps width
+  const captureValidVideoFrame = useCallback((vid: HTMLVideoElement): boolean => {
+    if (vid.readyState < 2 || vid.videoWidth <= 0 || vid.videoHeight <= 0 || vid.seeking) {
+      return false;
+    }
+    let buf = lastVideoFrameCanvasRef.current;
+    if (!buf) {
+      buf = document.createElement('canvas');
+      lastVideoFrameCanvasRef.current = buf;
+    }
+    if (buf.width !== vid.videoWidth || buf.height !== vid.videoHeight) {
+      buf.width = vid.videoWidth;
+      buf.height = vid.videoHeight;
+    }
+    const bctx = buf.getContext('2d');
+    if (bctx) {
+      try {
+        bctx.clearRect(0, 0, buf.width, buf.height);
+        bctx.drawImage(vid, 0, 0, buf.width, buf.height);
+        hasDecodedVideoFrameRef.current = true;
+        return true;
+      } catch {
+        return false;
+      }
+    }
+    return false;
+  }, []);
+
   const getLiveVideoSource = useCallback((): VideoDrawSource => {
     const vid = videoRef.current;
-    if (vid && videoReadyRef.current && vid.readyState >= 2 && vid.videoWidth > 0) {
+    if (
+      vid &&
+      videoReadyRef.current &&
+      vid.readyState >= 2 &&
+      vid.videoWidth > 0 &&
+      !vid.seeking
+    ) {
+      // Only snapshot into the offscreen hold buffer while paused/scrubbing (zero extra full-frame copy during 60fps playback!)
+      if (!isPlayingRef.current) {
+        captureValidVideoFrame(vid);
+      } else {
+        hasDecodedVideoFrameRef.current = true;
+      }
       return vid;
     }
-    const fb = fallbackImgRef.current;
-    if (fb && fb.complete && fb.naturalWidth > 0) {
-      return fb;
+    // Hold exact last decoded video frame during seeks / tool switches — ZERO width jump or flash!
+    const buf = lastVideoFrameCanvasRef.current;
+    if (buf && buf.width > 0 && buf.height > 0) {
+      return buf;
+    }
+    // Only use fallback image BEFORE the <video> has decoded its first real frame
+    if (!hasDecodedVideoFrameRef.current) {
+      const fb = fallbackImgRef.current;
+      if (fb && fb.complete && fb.naturalWidth > 0) {
+        return fb;
+      }
     }
     return null;
-  }, []);
+  }, [captureValidVideoFrame]);
+
+  // Reset cached video frame & fallback ONLY when switching to a different video asset (or clearing video)
+  useEffect(() => {
+    fallbackImgRef.current = null;
+    lastVideoFrameCanvasRef.current = null;
+    hasDecodedVideoFrameRef.current = false;
+    lastSeekTargetRef.current = null;
+    initialSeekDoneRef.current = false;
+  }, [activeAssetId]);
+
+  // L7.4: Restore onboarding empty-state prompt on New Blank Canvas
+  useEffect(() => {
+    if (
+      state.layers.length === 0 &&
+      !state.activeVideoId &&
+      state.mediaBin.length === 0 &&
+      state.past.length === 0
+    ) {
+      setEmptyDismissed(false);
+    }
+  }, [state.activeVideoId, state.layers.length, state.mediaBin.length, state.past.length]);
 
   // Measure available stage area for responsive 512x512 canvas sizing
   useEffect(() => {
@@ -356,24 +457,53 @@ export function StageCanvas() {
     };
   }, [state.layers]);
 
-  // Auto-add newly imported image when user triggered "+ Add Image Overlay" from the Tool Rail
-  useEffect(() => {
-    const before = pendingImageAddRef.current;
-    if (!before) return;
-    const newImages = state.mediaBin.filter((a) => a.kind === 'image' && !before.has(a.id));
-    if (newImages.length > 0) {
-      pendingImageAddRef.current = null;
-      for (const imgAsset of newImages) {
-        addImageLayerFromAsset(imgAsset);
+  // Draw canonical 512x512 frame onto HiDPI display canvas (accepts live playhead override for 60fps playback)
+  const paintCanvas = useCallback(
+    (overridePlayheadSec?: number) => {
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const dpr = Math.min(window.devicePixelRatio || 1, 2);
+      const targetPx = Math.round(CANVAS_SIZE * dpr);
+      if (canvas.width !== targetPx || canvas.height !== targetPx) {
+        canvas.width = targetPx;
+        canvas.height = targetPx;
       }
-    }
-  }, [addImageLayerFromAsset, state.mediaBin]);
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+
+      const st = stateRef.current;
+      const clipTimeSec = getClipTimeSec(st, overridePlayheadSec);
+      ctx.save();
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      renderCompositeFrame(ctx, {
+        canvasBg: st.canvasBg,
+        layers: st.layers,
+        clipTimeSec,
+        videoSource: getLiveVideoSource(),
+        imageCache: imageCacheRef.current,
+        previewFontLayerId: st.selectedLayerId,
+        previewFontFamily: st.previewFontFamily,
+        liveStroke: liveStrokeRef.current,
+        hiddenLayerId: editingTextIdRef.current,
+        renderBg: true,
+        renderVideo: true,
+        renderOverlays: true,
+        showLoadingPlaceholders: true,
+      });
+
+      ctx.restore();
+    },
+    [getLiveVideoSource],
+  );
 
   // Load / swap hidden <video> source when active video asset or proxyUrl updates
   useEffect(() => {
     const vid = videoRef.current;
-    fallbackImgRef.current = null;
     pendingSeekRef.current = null;
+    initialSeekDoneRef.current = false;
+    videoReadyRef.current = false;
     setVideoReady(false);
 
     if (!vid) return;
@@ -381,28 +511,38 @@ export function StageCanvas() {
       vid.pause();
       vid.removeAttribute('src');
       vid.load();
-      setRenderTick((t) => t + 1);
+      paintCanvas();
       return;
     }
 
+    // Listen ONLY to loadeddata (fires once per source load), NOT canplay (which fires on every seek/buffer!)
     const onLoadedData = () => {
+      videoReadyRef.current = true;
       setVideoReady(true);
-      const targetSec = stateRef.current.timeline.playheadSec;
-      if (Number.isFinite(targetSec) && vid.duration > 0) {
-        try {
-          vid.currentTime = clamp(targetSec, 0, Math.max(0, vid.duration - 0.005));
-        } catch {
-          // ignore initial seek errors before metadata stabilizes
+      captureValidVideoFrame(vid);
+
+      if (!initialSeekDoneRef.current) {
+        initialSeekDoneRef.current = true;
+        const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : 9999;
+        const targetSec = clamp(stateRef.current.timeline.playheadSec, 0, Math.max(0, maxSec));
+        lastSeekTargetRef.current = targetSec;
+        if (Math.abs(vid.currentTime - targetSec) > 0.012) {
+          try {
+            vid.currentTime = targetSec;
+            return;
+          } catch {
+            // ignore transient seek error
+          }
         }
       }
-      setRenderTick((t) => t + 1);
+      paintCanvas();
     };
 
     const onSeeked = () => {
       if (pendingSeekRef.current !== null && !vid.seeking) {
         const next = pendingSeekRef.current;
         pendingSeekRef.current = null;
-        if (Math.abs(vid.currentTime - next) > 0.008) {
+        if (Math.abs(vid.currentTime - next) > 0.006) {
           try {
             vid.currentTime = next;
             return;
@@ -411,16 +551,17 @@ export function StageCanvas() {
           }
         }
       }
-      setRenderTick((t) => t + 1);
+      captureValidVideoFrame(vid);
+      paintCanvas();
     };
 
     const onError = () => {
+      videoReadyRef.current = false;
       setVideoReady(false);
-      setRenderTick((t) => t + 1);
+      paintCanvas();
     };
 
     vid.addEventListener('loadeddata', onLoadedData);
-    vid.addEventListener('canplay', onLoadedData);
     vid.addEventListener('seeked', onSeeked);
     vid.addEventListener('error', onError);
 
@@ -429,59 +570,70 @@ export function StageCanvas() {
 
     return () => {
       vid.removeEventListener('loadeddata', onLoadedData);
-      vid.removeEventListener('canplay', onLoadedData);
       vid.removeEventListener('seeked', onSeeked);
       vid.removeEventListener('error', onError);
     };
-  }, [videoSourceUrl]);
+  }, [captureValidVideoFrame, paintCanvas, videoSourceUrl]);
 
-  // Immediate fallback image (thumbUrl -> extract_exact_frame) while proxy is still building
+  // Immediate fallback image (thumbUrl -> extract_exact_frame) ONLY before <video> decodes its first frame (M1.4)
   useEffect(() => {
-    if (!activeVideoAsset || videoReady) return;
+    if (
+      !activeAssetId ||
+      videoReady ||
+      hasDecodedVideoFrameRef.current ||
+      activeAssetProxyStatus === 'ready'
+    ) {
+      return;
+    }
     let cancelled = false;
 
     const loadFallbackUrl = (url: string) => {
       const img = new Image();
       img.crossOrigin = 'anonymous';
       img.onload = () => {
-        if (!cancelled) {
+        if (!cancelled && !hasDecodedVideoFrameRef.current) {
           fallbackImgRef.current = img;
-          setRenderTick((t) => t + 1);
+          paintCanvas();
         }
       };
       img.src = url;
     };
 
-    if (!fallbackImgRef.current && activeVideoAsset.thumbUrl) {
-      loadFallbackUrl(activeVideoAsset.thumbUrl);
+    if (!fallbackImgRef.current && activeAssetThumbUrl) {
+      loadFallbackUrl(activeAssetThumbUrl);
     }
 
     const timer = window.setTimeout(() => {
+      if (cancelled || videoReadyRef.current || hasDecodedVideoFrameRef.current) return;
       bridge
-        .extractExactFrame(activeVideoAsset.id, stateRef.current.timeline.playheadSec)
+        .extractExactFrame(activeAssetId, stateRef.current.timeline.playheadSec)
         .then((frameUrl) => {
-          if (!cancelled && frameUrl) {
+          if (!cancelled && !hasDecodedVideoFrameRef.current && frameUrl) {
             loadFallbackUrl(frameUrl);
           }
         })
         .catch(() => {});
-    }, 110);
+    }, 120);
 
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [activeVideoAsset, state.timeline.playheadSec, videoReady]);
+  }, [activeAssetId, activeAssetProxyStatus, activeAssetThumbUrl, paintCanvas, state.timeline.playheadSec, videoReady]);
 
-  // Sync <video> seek when playhead changes while paused (coalesced for <16ms scrubbing)
+  // Sync <video> seek ONLY when playheadSec genuinely changes while paused (never on tool switch / playback!)
   useEffect(() => {
-    if (state.timeline.isPlaying) return;
+    if (isPlayingRef.current || stateRef.current.timeline.isPlaying) return;
     const vid = videoRef.current;
     if (!vid || !videoReady || vid.readyState < 1) return;
 
     const maxSec = Number.isFinite(vid.duration) && vid.duration > 0 ? vid.duration - 0.004 : 9999;
     const target = clamp(state.timeline.playheadSec, 0, Math.max(0, maxSec));
-    if (Math.abs(vid.currentTime - target) < 0.008) return;
+    if (lastSeekTargetRef.current !== null && Math.abs(target - lastSeekTargetRef.current) < 0.0005) {
+      return;
+    }
+    lastSeekTargetRef.current = target;
+    if (Math.abs(vid.currentTime - target) < 0.004) return;
 
     if (vid.seeking) {
       pendingSeekRef.current = target;
@@ -493,48 +645,11 @@ export function StageCanvas() {
         // ignore transient seek errors
       }
     }
-  }, [state.timeline.isPlaying, state.timeline.playheadSec, videoReady]);
+  }, [state.timeline.playheadSec, videoReady]);
 
-  // Draw canonical 512x512 frame onto HiDPI display canvas
-  const paintCanvas = useCallback(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const dpr = Math.min(window.devicePixelRatio || 1, 2);
-    const targetPx = Math.round(CANVAS_SIZE * dpr);
-    if (canvas.width !== targetPx || canvas.height !== targetPx) {
-      canvas.width = targetPx;
-      canvas.height = targetPx;
-    }
-
-    const ctx = canvas.getContext('2d');
-    if (!ctx) return;
-
-    const st = stateRef.current;
-    const clipTimeSec = getClipTimeSec(st);
-    ctx.save();
-    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-
-    renderCompositeFrame(ctx, {
-      canvasBg: st.canvasBg,
-      layers: st.layers,
-      clipTimeSec,
-      videoSource: getLiveVideoSource(),
-      imageCache: imageCacheRef.current,
-      previewFontLayerId: st.selectedLayerId,
-      previewFontFamily: st.previewFontFamily,
-      liveStroke: liveStrokeRef.current,
-      hiddenLayerId: editingTextIdRef.current,
-      renderBg: true,
-      renderVideo: true,
-      renderOverlays: true,
-      showLoadingPlaceholders: true,
-    });
-
-    ctx.restore();
-  }, [getLiveVideoSource]);
-
-  // Re-paint whenever editor state, video readiness, live stroke, or async images change
+  // M1: Re-paint when editor state changes; skip redundant React paints during active playback (RAF loop drives 60fps painting!)
   useEffect(() => {
+    if (isPlayingRef.current) return;
     paintCanvas();
   }, [
     paintCanvas,
@@ -552,7 +667,7 @@ export function StageCanvas() {
     renderTick,
   ]);
 
-  // Smooth requestAnimationFrame loop playback (supports video + pure-overlay animated stickers + J/K/L shuttle)
+  // Smooth 60fps requestAnimationFrame loop playback (native <video>.play() for 0.25x..4x, seamless >4x/reverse/video-less)
   useEffect(() => {
     if (!state.timeline.isPlaying) {
       const vid = videoRef.current;
@@ -585,29 +700,30 @@ export function StageCanvas() {
       curPlayhead = initialBounds.start;
     }
 
-    const vid = videoRef.current;
-    const st0 = stateRef.current;
-    const canUseNativeVideoPlay =
+    const canUseNative = (st: typeof stateRef.current, v: HTMLVideoElement | null): boolean =>
       Boolean(activeVideoAssetRef.current) &&
       videoReadyRef.current &&
-      Boolean(vid) &&
-      st0.timeline.shuttleRate === 1 &&
-      st0.timeline.speed >= 0.25 &&
-      st0.timeline.speed <= 4;
+      Boolean(v) &&
+      st.timeline.shuttleRate === 1 &&
+      st.timeline.speed >= 0.25 &&
+      st.timeline.speed <= 4.0;
 
-    if (canUseNativeVideoPlay && vid) {
+    const vid = videoRef.current;
+    if (canUseNative(stateRef.current, vid) && vid) {
       try {
-        vid.currentTime = curPlayhead;
-        vid.playbackRate = st0.timeline.speed;
+        if (Math.abs(vid.currentTime - curPlayhead) > 0.02) {
+          vid.currentTime = curPlayhead;
+        }
+        vid.playbackRate = stateRef.current.timeline.speed;
         void vid.play().catch(() => {});
       } catch {
-        // fallback to manual stepping below
+        // fallback handled inside tick
       }
     } else if (vid && !vid.paused) {
       vid.pause();
     }
 
-    let lastStoreSync = 0;
+    let lastStoreSync = performance.now();
 
     const tick = (now: number) => {
       const dt = Math.min(0.1, Math.max(0, (now - lastTs) / 1000));
@@ -619,21 +735,26 @@ export function StageCanvas() {
       const { start, end } = getLoopBounds();
       const span = Math.max(0.05, end - start);
       const v = videoRef.current;
-      const usingNative =
-        Boolean(activeVideoAssetRef.current) &&
-        videoReadyRef.current &&
-        Boolean(v) &&
-        !v!.paused &&
-        st.timeline.shuttleRate === 1 &&
-        st.timeline.speed >= 0.25 &&
-        st.timeline.speed <= 4;
+      const wantNative = canUseNative(st, v);
 
-      if (usingNative && v) {
+      // Handle speed crossing 4.0x / shuttle transitions cleanly without fighting currentTime
+      if (wantNative && v) {
         if (Math.abs(v.playbackRate - st.timeline.speed) > 0.02) {
           v.playbackRate = st.timeline.speed;
         }
+        if (v.paused && !v.seeking) {
+          try {
+            if (Math.abs(v.currentTime - curPlayhead) > 0.03) {
+              v.currentTime = curPlayhead;
+            }
+            void v.play().catch(() => {});
+          } catch {
+            // ignore
+          }
+        }
         curPlayhead = v.currentTime;
         if (curPlayhead >= end - 0.012 || curPlayhead < start - 0.05) {
+          captureValidVideoFrame(v);
           curPlayhead = start;
           try {
             v.currentTime = start;
@@ -642,6 +763,9 @@ export function StageCanvas() {
           }
         }
       } else {
+        if (v && !v.paused) {
+          v.pause();
+        }
         const rate = activeVideoAssetRef.current
           ? st.timeline.speed * (st.timeline.shuttleRate || 1)
           : st.timeline.shuttleRate || 1;
@@ -653,18 +777,21 @@ export function StageCanvas() {
         }
         if (v && videoReadyRef.current && !v.seeking) {
           try {
-            v.currentTime = clamp(curPlayhead, 0, v.duration || curPlayhead);
+            const target = clamp(curPlayhead, 0, v.duration || curPlayhead);
+            if (Math.abs(v.currentTime - target) > 0.015) {
+              v.currentTime = target;
+            }
           } catch {
             // ignore
           }
         }
       }
 
-      if (now - lastStoreSync >= 32) {
+      if (now - lastStoreSync >= 50) {
         lastStoreSync = now;
         setTimeline({ playheadSec: curPlayhead });
       }
-      paintCanvas();
+      paintCanvas(curPlayhead);
       rafId = requestAnimationFrame(tick);
     };
 
@@ -672,9 +799,18 @@ export function StageCanvas() {
     return () => {
       cancelAnimationFrame(rafId);
       const v = videoRef.current;
-      if (v && !v.paused) v.pause();
+      if (v) {
+        if (!v.paused) {
+          curPlayhead = v.currentTime;
+          v.pause();
+        }
+        captureValidVideoFrame(v);
+      }
+      // Flush exact paused playhead to store & lastSeekTargetRef so pausing never snaps backward!
+      lastSeekTargetRef.current = curPlayhead;
+      setTimeline({ playheadSec: curPlayhead });
     };
-  }, [paintCanvas, setTimeline, state.timeline.isPlaying, state.timeline.shuttleRate, videoReady]);
+  }, [captureValidVideoFrame, paintCanvas, setTimeline, state.timeline.isPlaying, state.timeline.shuttleRate, videoReady]);
 
   // Compute selected layer bounds in canonical 512x512 coordinates for the SVG gizmo
   const selectedBounds = useMemo<LayerBounds | null>(() => {
@@ -737,9 +873,10 @@ export function StageCanvas() {
   ]);
 
   const openInlineTextEdit = useCallback(
-    (layer: TextLayer) => {
+    (layer: TextLayer, isNewlyCreated = false) => {
       if (layer.locked) return;
-      editingSnapshotRef.current = beginSnapshot();
+      editingIsNewRef.current = isNewlyCreated;
+      editingSnapshotRef.current = isNewlyCreated ? null : beginSnapshot();
       editingOrigTextRef.current = layer.text;
       selectLayer(layer.id);
       setEditingTextId(layer.id);
@@ -751,14 +888,23 @@ export function StageCanvas() {
     const id = editingTextIdRef.current;
     if (!id) return;
     const current = stateRef.current.layers.find((l): l is TextLayer => l.id === id && l.type === 'text');
-    if (current && editingSnapshotRef.current && current.text !== editingOrigTextRef.current) {
-      commitSnapshot(editingSnapshotRef.current);
+    if (current && current.text !== editingOrigTextRef.current) {
+      // M11: Coalesce newly created text edit into the creation snapshot; only push undo for existing layers
+      if (!editingIsNewRef.current && editingSnapshotRef.current) {
+        commitSnapshot(editingSnapshotRef.current);
+      }
+      const origFirstLine = editingOrigTextRef.current.trim().split('\n')[0]?.slice(0, 28) || '';
+      const shouldSyncName =
+        !current.name ||
+        current.name === 'New Text' ||
+        current.name === origFirstLine;
       const trimmedName = current.text.trim().split('\n')[0]?.slice(0, 28);
-      if (trimmedName) {
+      if (shouldSyncName && trimmedName) {
         updateLayer(id, { name: trimmedName }, false);
       }
     }
     editingSnapshotRef.current = null;
+    editingIsNewRef.current = false;
     setEditingTextId(null);
   }, [commitSnapshot, updateLayer]);
 
@@ -818,8 +964,10 @@ export function StageCanvas() {
   const handleStagePointerDown = useCallback(
     (e: ReactPointerEvent<HTMLDivElement>) => {
       if (e.button !== 0 && e.button !== 1) return;
+      // M11: Clicking outside inline textarea commits and stops without selecting/dragging underneath
       if (editingTextIdRef.current) {
         commitInlineTextEdit();
+        return;
       }
 
       const pt = clientToCanvas(e.clientX, e.clientY);
@@ -828,7 +976,7 @@ export function StageCanvas() {
 
       // 1. Freehand Pen tool
       if (effectiveTool === 'pen') {
-        e.currentTarget.setPointerCapture(e.pointerId);
+        safeSetPointerCapture(e.currentTarget, e.pointerId);
         const startPt = { x: Number(pt.x.toFixed(1)), y: Number(pt.y.toFixed(1)) };
         dragRef.current = { mode: 'draw-pen', points: [startPt] };
         setLiveStroke({
@@ -843,28 +991,19 @@ export function StageCanvas() {
       // 2. Text placement tool (click anywhere on canvas -> create & edit inline!)
       if (effectiveTool === 'text') {
         const created = addTextLayer('New Text');
-        updateLayer(
-          created.id,
-          {
-            x: clamp(Math.round(pt.x), 32, CANVAS_SIZE - 32),
-            y: clamp(Math.round(pt.y), 32, CANVAS_SIZE - 32),
-          },
-          false,
-        );
+        const nextX = clamp(Math.round(pt.x), 32, CANVAS_SIZE - 32);
+        const nextY = clamp(Math.round(pt.y), 32, CANVAS_SIZE - 32);
+        updateLayer(created.id, { x: nextX, y: nextY }, false);
         setEmptyDismissed(true);
         window.requestAnimationFrame(() => {
-          openInlineTextEdit({
-            ...created,
-            x: clamp(Math.round(pt.x), 32, CANVAS_SIZE - 32),
-            y: clamp(Math.round(pt.y), 32, CANVAS_SIZE - 32),
-          });
+          openInlineTextEdit({ ...created, x: nextX, y: nextY }, true);
         });
         return;
       }
 
       // 3. Shape drag-draw tool
       if (effectiveTool === 'shape') {
-        e.currentTarget.setPointerCapture(e.pointerId);
+        safeSetPointerCapture(e.currentTarget, e.pointerId);
         dragRef.current = {
           mode: 'draw-shape',
           startCanvas: pt,
@@ -875,21 +1014,23 @@ export function StageCanvas() {
         return;
       }
 
-      // 4. Video Pan / Crop tool (H or middle-click or Spacebar hold)
+      // 4. Video Pan / Crop tool (H or middle-click)
       if (effectiveTool === 'pan') {
         const vidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
-        if (vidLayer && !vidLayer.locked) {
-          e.currentTarget.setPointerCapture(e.pointerId);
+        if (vidLayer) {
           selectLayer(vidLayer.id);
-          dragRef.current = {
-            mode: 'pan-video',
-            layerId: vidLayer.id,
-            startCanvas: pt,
-            origPanX: vidLayer.panX,
-            origPanY: vidLayer.panY,
-            snapshot: beginSnapshot(),
-            moved: false,
-          };
+          if (!vidLayer.locked) {
+            safeSetPointerCapture(e.currentTarget, e.pointerId);
+            dragRef.current = {
+              mode: 'pan-video',
+              layerId: vidLayer.id,
+              startCanvas: pt,
+              origPanX: vidLayer.panX,
+              origPanY: vidLayer.panY,
+              snapshot: beginSnapshot(),
+              moved: false,
+            };
+          }
         }
         return;
       }
@@ -912,7 +1053,7 @@ export function StageCanvas() {
 
       if (hit && hit.type !== 'video') {
         selectLayer(hit.id);
-        e.currentTarget.setPointerCapture(e.pointerId);
+        safeSetPointerCapture(e.currentTarget, e.pointerId);
         const origBounds = ctx ? getLayerBounds(ctx, hit) : { cx: 256, cy: 256, width: 100, height: 100, rotationDeg: 0 };
         dragRef.current = {
           mode: 'move',
@@ -927,23 +1068,35 @@ export function StageCanvas() {
         return;
       }
 
-      // If no overlay hit and the Video layer is currently selected, allow direct video drag-pan!
+      // Clicking the visible VideoLayer on canvas selects it (and allows direct drag-pan if unlocked)
       const vidLayer = st.layers.find((l): l is VideoLayer => l.type === 'video' && l.visible);
-      if (vidLayer && !vidLayer.locked && st.selectedLayerId === vidLayer.id) {
-        e.currentTarget.setPointerCapture(e.pointerId);
-        dragRef.current = {
-          mode: 'pan-video',
-          layerId: vidLayer.id,
-          startCanvas: pt,
-          origPanX: vidLayer.panX,
-          origPanY: vidLayer.panY,
-          snapshot: beginSnapshot(),
-          moved: false,
-        };
-        return;
+      if (vidLayer) {
+        const srcDims = getSourceDimensions(getLiveVideoSource());
+        const fallbackAssetDims =
+          activeVideoAssetRef.current &&
+          activeVideoAssetRef.current.width > 0 &&
+          activeVideoAssetRef.current.height > 0
+            ? { w: activeVideoAssetRef.current.width, h: activeVideoAssetRef.current.height }
+            : null;
+        if (hitTestVideoLayer(vidLayer, pt.x, pt.y, srcDims ?? fallbackAssetDims)) {
+          selectLayer(vidLayer.id);
+          if (!vidLayer.locked) {
+            safeSetPointerCapture(e.currentTarget, e.pointerId);
+            dragRef.current = {
+              mode: 'pan-video',
+              layerId: vidLayer.id,
+              startCanvas: pt,
+              origPanX: vidLayer.panX,
+              origPanY: vidLayer.panY,
+              snapshot: beginSnapshot(),
+              moved: false,
+            };
+          }
+          return;
+        }
       }
 
-      // Otherwise deselect to reveal Canvas Background properties
+      // Clicked transparent empty canvas outside video -> show Canvas Background properties
       selectLayer(null);
     },
     [
@@ -951,6 +1104,7 @@ export function StageCanvas() {
       beginSnapshot,
       clientToCanvas,
       commitInlineTextEdit,
+      getLiveVideoSource,
       openInlineTextEdit,
       selectLayer,
       updateLayer,
@@ -963,7 +1117,7 @@ export function StageCanvas() {
       if (e.button !== 0 || !selectedLayer || selectedLayer.type === 'video' || selectedLayer.locked || !selectedBounds) {
         return;
       }
-      frameRef.current?.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(frameRef.current, e.pointerId);
       const pt = clientToCanvas(e.clientX, e.clientY);
       dragRef.current = {
         mode: 'resize',
@@ -985,7 +1139,7 @@ export function StageCanvas() {
       if (e.button !== 0 || !selectedLayer || selectedLayer.type === 'video' || selectedLayer.locked || !selectedBounds) {
         return;
       }
-      frameRef.current?.setPointerCapture(e.pointerId);
+      safeSetPointerCapture(frameRef.current, e.pointerId);
       const pt = clientToCanvas(e.clientX, e.clientY);
       const startAngleDeg = (Math.atan2(pt.y - selectedBounds.cy, pt.x - selectedBounds.cx) * 180) / Math.PI;
       dragRef.current = {
@@ -1037,7 +1191,9 @@ export function StageCanvas() {
       if (drag.mode === 'pan-video') {
         const dx = pt.x - drag.startCanvas.x;
         const dy = pt.y - drag.startCanvas.y;
-        if (Math.abs(dx) > 0.5 || Math.abs(dy) > 0.5) drag.moved = true;
+        // 2.5px deadzone so a clean click selects VideoLayer without nudging panX/panY
+        if (!drag.moved && dx * dx + dy * dy < 6.25) return;
+        drag.moved = true;
         let nextPanX = drag.origPanX + dx;
         let nextPanY = drag.origPanY + dy;
         const guides: SnapGuide[] = [];
@@ -1126,15 +1282,17 @@ export function StageCanvas() {
         drag.moved = true;
         const orig = drag.origLayer;
         const b = drag.origBounds;
-        const rad = (-b.rotationDeg * Math.PI) / 180;
-        const cos = Math.cos(rad);
-        const sin = Math.sin(rad);
+        const radInv = (-b.rotationDeg * Math.PI) / 180;
+        const cosInv = Math.cos(radInv);
+        const sinInv = Math.sin(radInv);
+        const cosFwd = cosInv;
+        const sinFwd = -sinInv;
 
         const rawDx = pt.x - drag.startCanvas.x;
         const rawDy = pt.y - drag.startCanvas.y;
         // Project pointer delta into layer's local unrotated axes
-        const ldx = rawDx * cos - rawDy * sin;
-        const ldy = rawDx * sin + rawDy * cos;
+        const ldx = rawDx * cosInv - rawDy * sinInv;
+        const ldy = rawDx * sinInv + rawDy * cosInv;
 
         const hasE = drag.handle.includes('e');
         const hasW = drag.handle.includes('w');
@@ -1144,10 +1302,23 @@ export function StageCanvas() {
 
         const signX = hasE ? 1 : hasW ? -1 : 0;
         const signY = hasS ? 1 : hasN ? -1 : 0;
+        // M10: Anchor opposite edge/corner by default; hold Alt for center-symmetric scaling
+        const symmetric = e.altKey;
+        const scaleMult = symmetric ? 2 : 1;
+
+        const shiftCenter = (deltaW: number, deltaH: number) => {
+          if (symmetric) return { dx: 0, dy: 0 };
+          const localShiftX = (signX * deltaW) / 2;
+          const localShiftY = (signY * deltaH) / 2;
+          return {
+            dx: localShiftX * cosFwd - localShiftY * sinFwd,
+            dy: localShiftX * sinFwd + localShiftY * cosFwd,
+          };
+        };
 
         if (orig.type === 'shape' || orig.type === 'image') {
-          let nextW = Math.max(18, orig.width + signX * ldx * 2);
-          let nextH = Math.max(18, orig.height + signY * ldy * 2);
+          let nextW = clamp(orig.width + signX * ldx * scaleMult, 18, CANVAS_SIZE * 2);
+          let nextH = clamp(orig.height + signY * ldy * scaleMult, 18, CANVAS_SIZE * 2);
 
           // Image corners preserve aspect ratio by default (Shift frees it); Shape corners lock aspect when Shift held
           const lockAspect =
@@ -1157,15 +1328,18 @@ export function StageCanvas() {
             const scaleW = nextW / orig.width;
             const scaleH = nextH / orig.height;
             const unified = Math.abs(scaleW - 1) >= Math.abs(scaleH - 1) ? scaleW : scaleH;
-            nextW = Math.max(18, orig.width * unified);
-            nextH = Math.max(18, nextW / aspect);
+            nextW = clamp(orig.width * unified, 18, CANVAS_SIZE * 2);
+            nextH = clamp(nextW / aspect, 18, CANVAS_SIZE * 2);
           }
 
+          const shift = shiftCenter(nextW - orig.width, nextH - orig.height);
           updateLayer(
             orig.id,
             {
-              width: Math.round(clamp(nextW, 18, CANVAS_SIZE * 2)),
-              height: Math.round(clamp(nextH, 18, CANVAS_SIZE * 2)),
+              x: Math.round(orig.x + shift.dx),
+              y: Math.round(orig.y + shift.dy),
+              width: Math.round(nextW),
+              height: Math.round(nextH),
             } as Partial<ShapeLayer | ImageLayer>,
             false,
           );
@@ -1174,25 +1348,49 @@ export function StageCanvas() {
 
         if (orig.type === 'text') {
           if (isCorner) {
-            const scaleX = Math.max(0.25, (b.width + signX * ldx * 2) / Math.max(24, b.width));
-            const scaleY = Math.max(0.25, (b.height + signY * ldy * 2) / Math.max(24, b.height));
+            const scaleX = Math.max(0.25, (b.width + signX * ldx * scaleMult) / Math.max(24, b.width));
+            const scaleY = Math.max(0.25, (b.height + signY * ldy * scaleMult) / Math.max(24, b.height));
             const factor = (scaleX + scaleY) / 2;
+            const nextFontSize = clamp(orig.fontSize * factor, 12, 220);
+            const actualFactor = nextFontSize / Math.max(1, orig.fontSize);
+            const nextWidth = clamp(orig.width * actualFactor, 80, CANVAS_SIZE * 1.6);
+            const shift = shiftCenter(b.width * (actualFactor - 1), b.height * (actualFactor - 1));
             updateLayer(
               orig.id,
               {
-                fontSize: Math.round(clamp(orig.fontSize * factor, 12, 220)),
-                width: Math.round(clamp(orig.width * factor, 80, CANVAS_SIZE * 1.6)),
+                x: Math.round(orig.x + shift.dx),
+                y: Math.round(orig.y + shift.dy),
+                fontSize: Math.round(nextFontSize),
+                width: Math.round(nextWidth),
               } as Partial<TextLayer>,
               false,
             );
           } else if (hasE || hasW) {
-            const nextWidth = clamp(orig.width + signX * ldx * 2, 72, CANVAS_SIZE * 1.6);
-            updateLayer(orig.id, { width: Math.round(nextWidth) } as Partial<TextLayer>, false);
-          } else if (hasN || hasS) {
-            const scaleY = Math.max(0.3, (b.height + signY * ldy * 2) / Math.max(24, b.height));
+            const nextWidth = clamp(orig.width + signX * ldx * scaleMult, 72, CANVAS_SIZE * 1.6);
+            const deltaW = nextWidth - orig.width;
+            // Anchor opposite side cleanly even for left/right aligned text
+            const shift = shiftCenter(deltaW, 0);
             updateLayer(
               orig.id,
-              { fontSize: Math.round(clamp(orig.fontSize * scaleY, 12, 220)) } as Partial<TextLayer>,
+              {
+                x: Math.round(orig.x + shift.dx),
+                y: Math.round(orig.y + shift.dy),
+                width: Math.round(nextWidth),
+              } as Partial<TextLayer>,
+              false,
+            );
+          } else if (hasN || hasS) {
+            const scaleY = Math.max(0.3, (b.height + signY * ldy * scaleMult) / Math.max(24, b.height));
+            const nextFontSize = clamp(orig.fontSize * scaleY, 12, 220);
+            const actualFactor = nextFontSize / Math.max(1, orig.fontSize);
+            const shift = shiftCenter(0, b.height * (actualFactor - 1));
+            updateLayer(
+              orig.id,
+              {
+                x: Math.round(orig.x + shift.dx),
+                y: Math.round(orig.y + shift.dy),
+                fontSize: Math.round(nextFontSize),
+              } as Partial<TextLayer>,
               false,
             );
           }
@@ -1201,26 +1399,42 @@ export function StageCanvas() {
 
         if (orig.type === 'freehand') {
           const fb = getFreehandLocalBounds(orig);
-          let nextScaleX = orig.scaleX;
-          let nextScaleY = orig.scaleY;
-          if (signX !== 0) {
-            const nextW = Math.max(18, b.width + signX * ldx * 2);
-            nextScaleX = clamp(nextW / Math.max(16, fb.localWidth), 0.15, 6);
-          }
-          if (signY !== 0) {
-            const nextH = Math.max(18, b.height + signY * ldy * 2);
-            nextScaleY = clamp(nextH / Math.max(16, fb.localHeight), 0.15, 6);
-          }
+          const origSX = Math.abs(orig.scaleX || 1);
+          const origSY = Math.abs(orig.scaleY || 1);
+          const sxSign = orig.scaleX < 0 ? -1 : 1;
+          const sySign = orig.scaleY < 0 ? -1 : 1;
+          let nextSX = origSX;
+          let nextSY = origSY;
+
           if (isCorner && !e.shiftKey) {
-            const avg = (nextScaleX + nextScaleY) / 2;
-            nextScaleX = avg;
-            nextScaleY = avg;
+            // L7.6: Preserve existing FreehandLayer aspect ratio instead of snapping to 1:1
+            const ratioX = (b.width + signX * ldx * scaleMult) / Math.max(16, b.width);
+            const ratioY = (b.height + signY * ldy * scaleMult) / Math.max(16, b.height);
+            const factor = Math.abs(ratioX - 1) >= Math.abs(ratioY - 1) ? ratioX : ratioY;
+            const clampedFactor = clamp(factor, 0.15 / Math.min(origSX, origSY), 6 / Math.max(origSX, origSY));
+            nextSX = clamp(origSX * clampedFactor, 0.15, 6);
+            nextSY = clamp(origSY * clampedFactor, 0.15, 6);
+          } else {
+            if (signX !== 0) {
+              const nextW = Math.max(18, b.width + signX * ldx * scaleMult);
+              nextSX = clamp(nextW / Math.max(16, fb.localWidth), 0.15, 6);
+            }
+            if (signY !== 0) {
+              const nextH = Math.max(18, b.height + signY * ldy * scaleMult);
+              nextSY = clamp(nextH / Math.max(16, fb.localHeight), 0.15, 6);
+            }
           }
+
+          const newW = fb.localWidth * nextSX;
+          const newH = fb.localHeight * nextSY;
+          const shift = shiftCenter(newW - b.width, newH - b.height);
           updateLayer(
             orig.id,
             {
-              scaleX: Number(nextScaleX.toFixed(3)),
-              scaleY: Number(nextScaleY.toFixed(3)),
+              x: Math.round(orig.x + shift.dx),
+              y: Math.round(orig.y + shift.dy),
+              scaleX: Number((sxSign * nextSX).toFixed(3)),
+              scaleY: Number((sySign * nextSY).toFixed(3)),
             } as Partial<FreehandLayer>,
             false,
           );
@@ -1235,9 +1449,7 @@ export function StageCanvas() {
       const drag = dragRef.current;
       if (!drag) return;
       dragRef.current = null;
-      if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-        e.currentTarget.releasePointerCapture(e.pointerId);
-      }
+      safeReleasePointerCapture(e.currentTarget, e.pointerId);
 
       setSnapGuides([]);
       setRotateBadgeDeg(null);
@@ -1341,17 +1553,22 @@ export function StageCanvas() {
     const created = addTextLayer('New Text');
     setEmptyDismissed(true);
     window.requestAnimationFrame(() => {
-      openInlineTextEdit(created);
+      openInlineTextEdit(created, true);
     });
   }, [addTextLayer, openInlineTextEdit]);
 
+  // H15: Use pickAndImportMedia('image') return value directly (handles already-imported images & multi-select)
   const handleRailAddImage = useCallback(async () => {
-    pendingImageAddRef.current = new Set(stateRef.current.mediaBin.map((a) => a.id));
-    await pickAndImportMedia('image');
-    window.setTimeout(() => {
-      pendingImageAddRef.current = null;
-    }, 3000);
-  }, [pickAndImportMedia]);
+    const imported = await pickAndImportMedia('image');
+    if (imported.length > 0) {
+      for (const asset of imported) {
+        if (asset.kind === 'image') {
+          addImageLayerFromAsset(asset);
+        }
+      }
+      setEmptyDismissed(true);
+    }
+  }, [addImageLayerFromAsset, pickAndImportMedia]);
 
   const handleResetVideoCrop = useCallback(() => {
     if (!activeVideoLayer) return;
@@ -1873,14 +2090,24 @@ export function StageCanvas() {
               </span>
             </div>
           )}
-          {/* Hidden Synced <video> Element (HTTP Range 206 + CORS-clean) */}
+          {/* Synced <video> kept in active Blink compositor (not display:none!) for 60fps WebView2 decoding */}
           <video
             ref={videoRef}
+            aria-hidden="true"
             crossOrigin="anonymous"
             preload="auto"
             muted
             playsInline
-            style={{ display: 'none' }}
+            style={{
+              position: 'absolute',
+              width: 1,
+              height: 1,
+              opacity: 0.001,
+              pointerEvents: 'none',
+              left: 0,
+              top: 0,
+              zIndex: -1,
+            }}
           />
 
           {/* Interactive 512x512 Sticker Frame */}

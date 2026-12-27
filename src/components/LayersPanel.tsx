@@ -87,7 +87,8 @@ const LAYERS_STYLES = `
   box-shadow: 0 1px 0 var(--border-ink, #2D2D2D);
 }
 .sb-lyr-add-btn:hover {
-  background: var(--bg-surface-warm, #FAF8F3);
+  background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
 }
 .sb-lyr-add-btn:active {
   transform: translateY(1px);
@@ -336,7 +337,7 @@ export function LayersPanel() {
     setCanvasBg,
   } = useEditor();
 
-  const { layers, selectedLayerId, canvasBg, timeline, mediaBin } = state;
+  const { layers, selectedLayerId, canvasBg, timeline } = state;
 
   // Render top = frontmost (reverse of bottom-to-top state.layers array)
   const displayLayers = useMemo(() => [...layers].reverse(), [layers]);
@@ -345,39 +346,35 @@ export function LayersPanel() {
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState('');
 
-  // Auto-add newly imported image as an ImageLayer when clicking "+Img"
-  const pendingImgImportRef = useRef<Set<string> | null>(null);
-  useEffect(() => {
-    const prevIds = pendingImgImportRef.current;
-    if (!prevIds) return;
-    const newlyAddedImg = mediaBin.find((a) => a.kind === 'image' && !prevIds.has(a.id));
-    if (newlyAddedImg) {
-      pendingImgImportRef.current = null;
-      addImageLayerFromAsset(newlyAddedImg);
-    }
-  }, [mediaBin, addImageLayerFromAsset]);
-
+  // H15: pickAndImportMedia returns Promise<MediaAsset[]>, so add every returned image directly
+  // (works cleanly for already-imported images and multi-select with zero race timeouts).
   const handleAddImageClick = async () => {
-    const existingImageIds = new Set(mediaBin.filter((a) => a.kind === 'image').map((a) => a.id));
-    pendingImgImportRef.current = existingImageIds;
-    await pickAndImportMedia('image');
-    // Fallback if user cancelled or in browser mock mode with an existing image
-    window.setTimeout(() => {
-      if (pendingImgImportRef.current) {
-        pendingImgImportRef.current = null;
+    const added = await pickAndImportMedia('image');
+    for (const asset of added) {
+      if (asset.kind === 'image') {
+        addImageLayerFromAsset(asset);
       }
-    }, 300);
+    }
   };
 
   // Pointer-based smooth drag-and-drop reordering (rock-solid in WebView2!)
   const rowRefs = useRef<Map<string, HTMLDivElement>>(new Map());
+  const activeDragCleanupRef = useRef<(() => void) | null>(null);
   const [dragFromDisplayIdx, setDragFromDisplayIdx] = useState<number | null>(null);
   const [dropSlot, setDropSlot] = useState<{ idx: number; pos: 'before' | 'after' } | null>(null);
+
+  useEffect(() => {
+    return () => {
+      activeDragCleanupRef.current?.();
+      activeDragCleanupRef.current = null;
+    };
+  }, []);
 
   const startRowDrag = (e: ReactPointerEvent<HTMLElement>, displayIdx: number) => {
     if (e.button !== 0 || displayLayers.length < 2) return;
     e.preventDefault();
     e.stopPropagation();
+    activeDragCleanupRef.current?.();
 
     const target = e.currentTarget;
     try {
@@ -402,7 +399,12 @@ export function LayersPanel() {
           best = { idx: i, pos, dist };
         }
       });
-      return best ? { idx: (best as { idx: number; pos: 'before' | 'after' }).idx, pos: (best as { idx: number; pos: 'before' | 'after' }).pos } : null;
+      return best
+        ? {
+            idx: (best as { idx: number; pos: 'before' | 'after' }).idx,
+            pos: (best as { idx: number; pos: 'before' | 'after' }).pos,
+          }
+        : null;
     };
 
     const onMove = (ev: PointerEvent) => {
@@ -415,10 +417,15 @@ export function LayersPanel() {
       setDropSlot(latestSlot);
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      if (activeDragCleanupRef.current === cleanup) activeDragCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
 
       if (dragging && latestSlot) {
         let targetDisplayIdx =
@@ -437,6 +444,7 @@ export function LayersPanel() {
       setDropSlot(null);
     };
 
+    activeDragCleanupRef.current = cleanup;
     window.addEventListener('pointermove', onMove);
     window.addEventListener('pointerup', onUp);
     window.addEventListener('pointercancel', onUp);

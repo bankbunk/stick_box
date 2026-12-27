@@ -84,6 +84,7 @@ const PROPERTIES_STYLES = `
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  overflow: hidden;
   background: var(--bg-panel, #E8E4D9);
   color: var(--ink, #2D2D2D);
   font-family: var(--font-sans, 'Segoe UI Variable', 'Segoe UI', system-ui, sans-serif);
@@ -116,11 +117,17 @@ const PROPERTIES_STYLES = `
 }
 .sb-prop-body {
   flex: 1 1 auto;
+  min-height: 0;
   overflow-y: auto;
-  padding: 10px 11px 14px;
+  overscroll-behavior: contain;
+  scrollbar-gutter: stable;
+  padding: 10px 11px 18px;
   display: flex;
   flex-direction: column;
   gap: 10px;
+}
+.sb-prop-body > * {
+  flex-shrink: 0;
 }
 .sb-prop-field {
   display: flex;
@@ -193,9 +200,10 @@ const PROPERTIES_STYLES = `
 }
 .sb-prop-seg-btn:hover {
   color: var(--ink-strong, #1A1A1A);
-  background: rgba(45,45,45,0.06);
+  background: rgba(45,45,45,0.08);
 }
-.sb-prop-seg-btn.active {
+.sb-prop-seg-btn.active,
+.sb-prop-seg-btn.active:hover {
   background: var(--ink, #2D2D2D);
   color: #FFFFFF;
 }
@@ -228,7 +236,8 @@ const PROPERTIES_STYLES = `
   box-shadow: 0 1px 0 var(--border-ink, #2D2D2D);
 }
 .sb-prop-btn:hover:not(:disabled) {
-  background: var(--bg-surface-warm, #FAF8F3);
+  background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
 }
 .sb-prop-btn:active:not(:disabled) {
   transform: translateY(1px);
@@ -238,9 +247,13 @@ const PROPERTIES_STYLES = `
   background: var(--ink, #2D2D2D);
   color: #FFFFFF;
 }
-.sb-prop-btn.danger:hover {
+.sb-prop-btn.active:hover:not(:disabled) {
+  background: var(--ink-strong, #1A1A1A);
+  color: #FFFFFF;
+}
+.sb-prop-btn.danger:hover:not(:disabled) {
   background: var(--accent, #D32F2F);
-  border-color: var(--accent, #D32F2F);
+  border-color: var(--accent-hover, #B71C1C);
   color: #FFFFFF;
 }
 .sb-prop-range {
@@ -308,6 +321,7 @@ const PROPERTIES_STYLES = `
   border-radius: var(--r-sm, 4px);
   background: var(--bg-surface-warm, #FAF8F3);
   overflow: hidden;
+  flex-shrink: 0;
 }
 .sb-prop-summary {
   display: flex;
@@ -323,7 +337,18 @@ const PROPERTIES_STYLES = `
   list-style: none;
   user-select: none;
 }
+.sb-prop-summary:hover {
+  background: var(--bg-hover, #E2DDD0);
+}
 .sb-prop-summary::-webkit-details-marker { display: none; }
+.sb-prop-chev {
+  transition: transform 140ms ease;
+  transform: rotate(-90deg);
+  flex-shrink: 0;
+}
+.sb-prop-details[open] > .sb-prop-summary .sb-prop-chev {
+  transform: rotate(0deg);
+}
 .sb-prop-details-body {
   padding: 7px 8px 9px;
   border-top: 1px solid var(--border-soft, #DCD6C8);
@@ -361,8 +386,11 @@ const PROPERTIES_STYLES = `
 }
 .sb-prop-shape-btn:hover {
   border-color: var(--border-ink, #2D2D2D);
+  background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
 }
-.sb-prop-shape-btn.active {
+.sb-prop-shape-btn.active,
+.sb-prop-shape-btn.active:hover {
   background: var(--ink, #2D2D2D);
   border-color: var(--ink, #2D2D2D);
   color: #FFFFFF;
@@ -444,9 +472,18 @@ const PROPERTIES_STYLES = `
   font-weight: 800;
   cursor: pointer;
 }
+.sb-fp-chip:hover {
+  background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
+}
 .sb-fp-chip.active {
   background: var(--accent, #D32F2F);
   border-color: var(--accent, #D32F2F);
+  color: #FFFFFF;
+}
+.sb-fp-chip.active:hover {
+  background: var(--accent-hover, #B71C1C);
+  border-color: var(--accent-hover, #B71C1C);
   color: #FFFFFF;
 }
 .sb-fp-list {
@@ -511,7 +548,8 @@ const PROPERTIES_STYLES = `
   text-align: left;
 }
 .sb-prop-hint-btn:hover {
-  background: var(--bg-surface-warm, #FAF8F3);
+  background: var(--bg-hover, #E2DDD0);
+  color: var(--ink-strong, #1A1A1A);
 }
 .sb-prop-hint-btn:active {
   transform: translateY(1px);
@@ -629,7 +667,39 @@ function ColorControl({
 }
 
 // ---------------------------------------------------------------------------
-// Collapsible Section Wrapper (<details>)
+// Parse & format CSS colors with alpha (preserves Drop Shadow opacity — M9)
+// ---------------------------------------------------------------------------
+function parseColorWithAlpha(raw: string): { hex: string; alpha: number } {
+  const s = (raw || '').trim();
+  const hexMatch = /^#([0-9a-fA-F]{6})$/.exec(s);
+  if (hexMatch) return { hex: `#${hexMatch[1].toUpperCase()}`, alpha: 1 };
+  const shortHex = /^#([0-9a-fA-F]{3})$/.exec(s);
+  if (shortHex) {
+    const [r, g, b] = shortHex[1].split('');
+    return { hex: `#${r}${r}${g}${g}${b}${b}`.toUpperCase(), alpha: 1 };
+  }
+  const rgbaMatch =
+    /^rgba?\(\s*(\d{1,3})\s*,\s*(\d{1,3})\s*,\s*(\d{1,3})(?:\s*,\s*([0-9.]+))?\s*\)$/i.exec(s);
+  if (rgbaMatch) {
+    const toHex = (n: string) => clamp(Number.parseInt(n, 10), 0, 255).toString(16).padStart(2, '0');
+    const hex = `#${toHex(rgbaMatch[1])}${toHex(rgbaMatch[2])}${toHex(rgbaMatch[3])}`.toUpperCase();
+    const alpha = rgbaMatch[4] !== undefined ? clamp(Number.parseFloat(rgbaMatch[4]), 0, 1) : 1;
+    return { hex, alpha };
+  }
+  return { hex: '#000000', alpha: 0.55 };
+}
+
+function formatRgba(hex: string, alpha: number): string {
+  const clean = /^#[0-9a-fA-F]{6}$/.test(hex) ? hex : '#000000';
+  const r = Number.parseInt(clean.slice(1, 3), 16);
+  const g = Number.parseInt(clean.slice(3, 5), 16);
+  const b = Number.parseInt(clean.slice(5, 7), 16);
+  const a = Number(clamp(alpha, 0, 1).toFixed(2));
+  return `rgba(${r},${g},${b},${a})`;
+}
+
+// ---------------------------------------------------------------------------
+// Collapsible Section Wrapper (<details>) — H9: always freely collapsible
 // ---------------------------------------------------------------------------
 function SectionBox({
   title,
@@ -644,11 +714,26 @@ function SectionBox({
   defaultOpen?: boolean;
   children: ReactNode;
 }) {
+  const [isOpen, setIsOpen] = useState(() => Boolean(defaultOpen || enabled));
+  const prevEnabledRef = useRef(Boolean(enabled));
+
+  useEffect(() => {
+    const nowEnabled = Boolean(enabled);
+    if (!prevEnabledRef.current && nowEnabled) {
+      setIsOpen(true);
+    }
+    prevEnabledRef.current = nowEnabled;
+  }, [enabled]);
+
   return (
-    <details className="sb-prop-details" open={defaultOpen || enabled}>
+    <details
+      className="sb-prop-details"
+      open={isOpen}
+      onToggle={(e) => setIsOpen(e.currentTarget.open)}
+    >
       <summary className="sb-prop-summary">
         <span style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
-          <ChevronDown size={12} />
+          <ChevronDown size={12} className="sb-prop-chev" />
           {title}
         </span>
         {onToggleEnabled !== undefined && (
@@ -667,6 +752,54 @@ function SectionBox({
       </summary>
       <div className="sb-prop-details-body">{children}</div>
     </details>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Shared Layer Timing Steppers (Show From / Hide At)
+// ---------------------------------------------------------------------------
+function LayerTimingControls({
+  startSec,
+  endSec,
+  durationSec,
+  onChange,
+}: {
+  startSec: number;
+  endSec: number;
+  durationSec: number;
+  onChange: (patch: { startSec?: number; endSec?: number }) => void;
+}) {
+  return (
+    <div className="sb-prop-grid2">
+      <div className="sb-prop-field">
+        <span className="sb-prop-lbl">Show From</span>
+        <StudioStepper
+          compact
+          ariaLabel="Show From"
+          value={startSec}
+          min={0}
+          max={Math.max(0, endSec - 0.1)}
+          step={0.1}
+          decimals={2}
+          suffix="s"
+          onChange={(nextStart) => onChange({ startSec: nextStart })}
+        />
+      </div>
+      <div className="sb-prop-field">
+        <span className="sb-prop-lbl">Hide At</span>
+        <StudioStepper
+          compact
+          ariaLabel="Hide At"
+          value={endSec}
+          min={Math.min(durationSec, startSec + 0.1)}
+          max={durationSec}
+          step={0.1}
+          decimals={2}
+          suffix="s"
+          onChange={(nextEnd) => onChange({ endSec: nextEnd })}
+        />
+      </div>
+    </div>
   );
 }
 
@@ -951,8 +1084,8 @@ export function PropertiesPanel() {
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onHoverFont={setPreviewFontFamily}
             onRefreshFonts={() => refreshFonts(true)}
-            onRememberFont={(fontFamily, fontWeight) => {
-              saveSettings({ ...settings, lastFontFamily: fontFamily, lastFontWeight: fontWeight });
+            onRememberTextPrefs={(prefs) => {
+              void saveSettings({ ...settings, ...prefs });
             }}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
@@ -962,6 +1095,7 @@ export function PropertiesPanel() {
         {selectedLayer?.type === 'shape' && (
           <ShapeInspector
             layer={selectedLayer}
+            durationSec={state.timeline.durationSec}
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
@@ -971,6 +1105,7 @@ export function PropertiesPanel() {
         {selectedLayer?.type === 'freehand' && (
           <FreehandInspector
             layer={selectedLayer}
+            durationSec={state.timeline.durationSec}
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onDelete={() => deleteLayer(selectedLayer.id)}
             onSliderStart={startSliderDrag}
@@ -982,6 +1117,7 @@ export function PropertiesPanel() {
           <ImageInspector
             layer={selectedLayer}
             asset={state.mediaBin.find((a) => a.id === selectedLayer.assetId) ?? null}
+            durationSec={state.timeline.durationSec}
             onUpdate={(patch, record = true) => updateLayer(selectedLayer.id, patch, record)}
             onSliderStart={startSliderDrag}
             onSliderEnd={endSliderDrag}
@@ -1012,7 +1148,7 @@ function TextInspector({
   onUpdate,
   onHoverFont,
   onRefreshFonts,
-  onRememberFont,
+  onRememberTextPrefs,
   onSliderStart,
   onSliderEnd,
 }: {
@@ -1023,7 +1159,12 @@ function TextInspector({
   onUpdate: (patch: Partial<TextLayer>, recordHistory?: boolean) => void;
   onHoverFont: (family: string | null) => void;
   onRefreshFonts: () => void;
-  onRememberFont: (family: string, weight: number) => void;
+  onRememberTextPrefs: (prefs: {
+    lastFontFamily?: string;
+    lastFontWeight?: number;
+    lastFontSize?: number;
+    lastTextColor?: string;
+  }) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
 }) {
@@ -1040,6 +1181,7 @@ function TextInspector({
   }, [matchedFont, layer.fontWeight]);
 
   const resolvedDir = resolveTextDirection(layer.text, layer.dir);
+  const parsedShadow = useMemo(() => parseColorWithAlpha(layer.shadowColor), [layer.shadowColor]);
 
   return (
     <>
@@ -1102,7 +1244,7 @@ function TextInspector({
               Math.abs(cur - layer.fontWeight) < Math.abs(best - layer.fontWeight) ? cur : best,
             );
             onUpdate({ fontFamily: font.family, fontWeight: bestWeight });
-            onRememberFont(font.family, bestWeight);
+            onRememberTextPrefs({ lastFontFamily: font.family, lastFontWeight: bestWeight });
           }}
         />
       </div>
@@ -1114,7 +1256,11 @@ function TextInspector({
           <select
             className="sb-prop-select"
             value={layer.fontWeight}
-            onChange={(e) => onUpdate({ fontWeight: Number(e.target.value) })}
+            onChange={(e) => {
+              const fontWeight = Number(e.target.value);
+              onUpdate({ fontWeight });
+              onRememberTextPrefs({ lastFontWeight: fontWeight });
+            }}
           >
             {availableWeights.map((w) => (
               <option key={w} value={w}>
@@ -1148,7 +1294,10 @@ function TextInspector({
             max={220}
             step={2}
             suffix="px"
-            onChange={(fontSize) => onUpdate({ fontSize })}
+            onChange={(fontSize) => {
+              onUpdate({ fontSize });
+              onRememberTextPrefs({ lastFontSize: fontSize });
+            }}
           />
         </div>
         <div className="sb-prop-field">
@@ -1172,7 +1321,10 @@ function TextInspector({
         <ColorControl
           ariaLabel="Text Color"
           value={layer.color}
-          onChange={(color) => onUpdate({ color })}
+          onChange={(color) => {
+            onUpdate({ color });
+            onRememberTextPrefs({ lastTextColor: color });
+          }}
         />
       </div>
 
@@ -1255,10 +1407,29 @@ function TextInspector({
       >
         <ColorControl
           ariaLabel="Shadow Color"
-          value={layer.shadowColor.startsWith('#') ? layer.shadowColor : '#000000'}
+          value={parsedShadow.hex}
           showDots={false}
-          onChange={(shadowColor) => onUpdate({ shadowColor })}
+          onChange={(hex) => onUpdate({ shadowColor: formatRgba(hex, parsedShadow.alpha) })}
         />
+        <div className="sb-prop-field">
+          <div className="sb-prop-lbl">
+            <span>Shadow Opacity</span>
+            <span className="mono">{Math.round(parsedShadow.alpha * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            className="studio-range sb-prop-range"
+            min={0.05}
+            max={1}
+            step={0.05}
+            value={parsedShadow.alpha}
+            onPointerDown={onSliderStart}
+            onPointerUp={onSliderEnd}
+            onChange={(e) =>
+              onUpdate({ shadowColor: formatRgba(parsedShadow.hex, Number(e.target.value)) }, false)
+            }
+          />
+        </div>
         <div className="sb-prop-field">
           <div className="sb-prop-lbl">
             <span>Blur</span>
@@ -1347,17 +1518,29 @@ function TextInspector({
             />
           </div>
           <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Radius</span>
+            <span className="sb-prop-lbl">Pad Y</span>
             <StudioStepper
               compact
-              value={layer.bgRadius}
+              value={layer.bgPaddingY}
               min={0}
               max={48}
               step={2}
               suffix="px"
-              onChange={(bgRadius) => onUpdate({ bgRadius })}
+              onChange={(bgPaddingY) => onUpdate({ bgPaddingY })}
             />
           </div>
+        </div>
+        <div className="sb-prop-field">
+          <span className="sb-prop-lbl">Corner Radius</span>
+          <StudioStepper
+            compact
+            value={layer.bgRadius}
+            min={0}
+            max={48}
+            step={2}
+            suffix="px"
+            onChange={(bgRadius) => onUpdate({ bgRadius })}
+          />
         </div>
       </SectionBox>
 
@@ -1406,34 +1589,12 @@ function TextInspector({
             />
           </div>
         </div>
-        <div className="sb-prop-grid2">
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Show From</span>
-            <StudioStepper
-              compact
-              value={layer.startSec}
-              min={0}
-              max={Math.max(0, layer.endSec - 0.1)}
-              step={0.1}
-              decimals={2}
-              suffix="s"
-              onChange={(startSec) => onUpdate({ startSec })}
-            />
-          </div>
-          <div className="sb-prop-field">
-            <span className="sb-prop-lbl">Hide At</span>
-            <StudioStepper
-              compact
-              value={layer.endSec}
-              min={Math.min(durationSec, layer.startSec + 0.1)}
-              max={durationSec}
-              step={0.1}
-              decimals={2}
-              suffix="s"
-              onChange={(endSec) => onUpdate({ endSec })}
-            />
-          </div>
-        </div>
+        <LayerTimingControls
+          startSec={layer.startSec}
+          endSec={layer.endSec}
+          durationSec={durationSec}
+          onChange={(patch) => onUpdate(patch)}
+        />
       </SectionBox>
     </>
   );
@@ -1454,11 +1615,13 @@ const SHAPE_OPTIONS: Array<{ kind: ShapeKind; label: string; icon: ReactNode }> 
 
 function ShapeInspector({
   layer,
+  durationSec,
   onUpdate,
   onSliderStart,
   onSliderEnd,
 }: {
   layer: ShapeLayer;
+  durationSec: number;
   onUpdate: (patch: Partial<ShapeLayer>, recordHistory?: boolean) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
@@ -1657,6 +1820,15 @@ function ShapeInspector({
           </button>
         </div>
       </div>
+
+      <SectionBox title="Timing">
+        <LayerTimingControls
+          startSec={layer.startSec}
+          endSec={layer.endSec}
+          durationSec={durationSec}
+          onChange={(patch) => onUpdate(patch)}
+        />
+      </SectionBox>
     </>
   );
 }
@@ -1666,12 +1838,14 @@ function ShapeInspector({
 // ===========================================================================
 function FreehandInspector({
   layer,
+  durationSec,
   onUpdate,
   onDelete,
   onSliderStart,
   onSliderEnd,
 }: {
   layer: FreehandLayer;
+  durationSec: number;
   onUpdate: (patch: Partial<FreehandLayer>, recordHistory?: boolean) => void;
   onDelete: () => void;
   onSliderStart: () => void;
@@ -1781,6 +1955,15 @@ function FreehandInspector({
           <span>Clear Stroke</span>
         </button>
       </div>
+
+      <SectionBox title="Timing">
+        <LayerTimingControls
+          startSec={layer.startSec}
+          endSec={layer.endSec}
+          durationSec={durationSec}
+          onChange={(patch) => onUpdate(patch)}
+        />
+      </SectionBox>
     </>
   );
 }
@@ -1791,12 +1974,14 @@ function FreehandInspector({
 function ImageInspector({
   layer,
   asset,
+  durationSec,
   onUpdate,
   onSliderStart,
   onSliderEnd,
 }: {
   layer: ImageLayer;
   asset: { width: number; height: number } | null;
+  durationSec: number;
   onUpdate: (patch: Partial<ImageLayer>, recordHistory?: boolean) => void;
   onSliderStart: () => void;
   onSliderEnd: () => void;
@@ -1949,6 +2134,15 @@ function ImageInspector({
           <span>Drop Shadow</span>
         </label>
       </div>
+
+      <SectionBox title="Timing">
+        <LayerTimingControls
+          startSec={layer.startSec}
+          endSec={layer.endSec}
+          durationSec={durationSec}
+          onChange={(patch) => onUpdate(patch)}
+        />
+      </SectionBox>
     </>
   );
 }

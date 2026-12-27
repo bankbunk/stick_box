@@ -7,7 +7,6 @@ use std::os::windows::process::CommandExt;
 #[cfg(windows)]
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 #[cfg(windows)]
-#[allow(dead_code)]
 const BELOW_NORMAL_PRIORITY_CLASS: u32 = 0x0000_4000;
 #[cfg(windows)]
 const NORMAL_PRIORITY_CLASS: u32 = 0x0000_0020;
@@ -35,7 +34,6 @@ pub fn configure_hidden_command_low_priority(cmd: &mut Command) {
     }
 }
 
-#[allow(dead_code)]
 pub fn configure_tokio_hidden_command(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
@@ -47,7 +45,6 @@ pub fn configure_tokio_hidden_command(cmd: &mut tokio::process::Command) {
     }
 }
 
-#[allow(dead_code)]
 pub fn configure_tokio_hidden_command_low_priority(cmd: &mut tokio::process::Command) {
     #[cfg(windows)]
     {
@@ -383,16 +380,15 @@ mod win_ffi {
 }
 
 /// Ensures every spawned FFmpeg process terminates cleanly if Stick Box exits or crashes.
-#[allow(dead_code)]
 pub struct JobGuard {
     #[cfg(windows)]
     handle: win_ffi::Handle,
+    active_pids: std::sync::Mutex<std::collections::HashSet<u32>>,
 }
 
 unsafe impl Send for JobGuard {}
 unsafe impl Sync for JobGuard {}
 
-#[allow(dead_code)]
 impl JobGuard {
     pub fn new() -> Self {
         #[cfg(windows)]
@@ -412,18 +408,27 @@ impl JobGuard {
                     win_ffi::CloseHandle(job);
                     return Self {
                         handle: std::ptr::null_mut(),
+                        active_pids: std::sync::Mutex::new(std::collections::HashSet::new()),
                     };
                 }
             }
-            Self { handle: job }
+            Self {
+                handle: job,
+                active_pids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            }
         }
         #[cfg(not(windows))]
         {
-            Self {}
+            Self {
+                active_pids: std::sync::Mutex::new(std::collections::HashSet::new()),
+            }
         }
     }
 
     pub fn assign_pid(&self, pid: u32) {
+        if let Ok(mut set) = self.active_pids.lock() {
+            set.insert(pid);
+        }
         #[cfg(windows)]
         unsafe {
             if self.handle.is_null() {
@@ -439,9 +444,22 @@ impl JobGuard {
                 win_ffi::CloseHandle(proc_handle);
             }
         }
-        #[cfg(not(windows))]
-        {
-            let _ = pid;
+    }
+
+    pub fn release_pid(&self, pid: u32) {
+        if let Ok(mut set) = self.active_pids.lock() {
+            set.remove(&pid);
+        }
+    }
+
+    pub fn terminate_all(&self) {
+        let pids: Vec<u32> = self
+            .active_pids
+            .lock()
+            .map(|mut set| set.drain().collect())
+            .unwrap_or_default();
+        for pid in pids {
+            let _ = terminate_process(pid);
         }
     }
 }

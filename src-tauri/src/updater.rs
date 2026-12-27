@@ -162,6 +162,13 @@ pub async fn check_app_update(paths: &AppPaths) -> Result<UpdateInfo, String> {
 }
 
 pub async fn install_app_update(app: &AppHandle, paths: &AppPaths) -> Result<(), String> {
+    if !paths.portable_mode {
+        return Err(format!(
+            "Cannot self-update because '{}' is read-only. Move Stick Box to a writable folder to enable automatic updates.",
+            paths.exe_dir.display()
+        ));
+    }
+
     let info = check_app_update(paths).await?;
     if !info.update_available {
         return Err(format!(
@@ -172,6 +179,10 @@ pub async fn install_app_update(app: &AppHandle, paths: &AppPaths) -> Result<(),
     let zip_url = info
         .asset_url
         .ok_or_else(|| format!("Release is missing {UPDATE_ZIP_NAME}."))?;
+    let expected_sha256 = info.sha256.clone().ok_or_else(|| {
+        "Release is missing a SHA-256 checksum (SHA256SUMS.txt). Update aborted for safety."
+            .to_string()
+    })?;
 
     let updater_exe = paths.updater_exe();
     if !updater_exe.is_file() {
@@ -195,13 +206,11 @@ pub async fn install_app_update(app: &AppHandle, paths: &AppPaths) -> Result<(),
         return Err(e);
     }
 
-    if let Some(expected) = &info.sha256 {
-        emit_progress(app, "app_update", 95.0, "Verifying SHA-256 checksum…");
-        let actual = sha256_file(&zip_path)?;
-        if !actual.eq_ignore_ascii_case(expected) {
-            let _ = fs::remove_dir_all(&staging);
-            return Err("SHA-256 verification failed! Update aborted for safety.".into());
-        }
+    emit_progress(app, "app_update", 95.0, "Verifying SHA-256 checksum…");
+    let actual = sha256_file(&zip_path)?;
+    if !actual.eq_ignore_ascii_case(&expected_sha256) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("SHA-256 verification failed! Update aborted for safety.".into());
     }
 
     emit_progress(app, "app_update", 98.0, "Extracting update…");
@@ -380,6 +389,13 @@ pub async fn update_ffmpeg(
     paths: &AppPaths,
     force: bool,
 ) -> Result<FfmpegUpdateResult, String> {
+    if !paths.portable_mode {
+        return Err(format!(
+            "Cannot install FFmpeg because '{}' is read-only. Move Stick Box to a writable folder first.",
+            paths.exe_dir.display()
+        ));
+    }
+
     let client = http_client(&paths.read_app_version())?;
     emit_progress(
         app,

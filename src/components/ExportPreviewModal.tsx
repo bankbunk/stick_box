@@ -90,7 +90,7 @@ export function ExportPreviewModal() {
           </div>
 
           <div className={`export-preview-frame ${backdropClass}`}>
-            {result?.previewUrl ? (
+            {open && result?.previewUrl ? (
               <video
                 key={result.previewUrl}
                 src={result.previewUrl}

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, RwLock};
@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::media_server::MediaServer;
 use crate::paths::AppPaths;
+use crate::win_native::JobGuard;
 
 pub const TELEGRAM_MAX_BYTES: u64 = 262_144;
 pub const SAFE_CAP_BYTES: u64 = 261_500;
@@ -212,7 +213,6 @@ pub struct ClearCacheResult {
     pub files_removed: u64,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BootstrapPayload {
@@ -355,6 +355,8 @@ pub struct ExportOverlaySpec {
     #[serde(default)]
     pub start_sec: f64,
     pub end_sec: f64,
+    #[serde(default)]
+    pub behind_video: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -529,6 +531,8 @@ pub struct LoadedProject {
     pub summary: ProjectSummary,
     pub document: Value,
     pub media_assets: Vec<MediaAsset>,
+    #[serde(default)]
+    pub missing_assets: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -578,9 +582,13 @@ pub struct AppState {
     pub paths: AppPaths,
     pub settings: RwLock<AppSettings>,
     pub media_server: MediaServer,
+    pub job_guard: Arc<JobGuard>,
     pub assets: RwLock<HashMap<String, MediaAsset>>,
     pub active_exports: Mutex<HashMap<String, Arc<AtomicBool>>>,
+    pub in_flight_proxies: Mutex<HashSet<String>>,
     pub fonts_cache: RwLock<Option<Vec<SystemFontInfo>>>,
+    pub cached_system: RwLock<Option<SystemProfile>>,
+    pub last_preview_route: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -589,9 +597,13 @@ impl AppState {
             paths,
             settings: RwLock::new(settings),
             media_server,
+            job_guard: Arc::new(JobGuard::new()),
             assets: RwLock::new(HashMap::new()),
             active_exports: Mutex::new(HashMap::new()),
+            in_flight_proxies: Mutex::new(HashSet::new()),
             fonts_cache: RwLock::new(None),
+            cached_system: RwLock::new(None),
+            last_preview_route: Mutex::new(None),
         }
     }
 
@@ -608,5 +620,33 @@ impl AppState {
                 flag.store(true, std::sync::atomic::Ordering::SeqCst);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_app_settings_roundtrip_no_duplicate_fields() {
+        let orig = AppSettings::default();
+        let json = serde_json::to_string(&orig).unwrap();
+        let v: Value = serde_json::from_str(&json).unwrap();
+        let obj = v.as_object().unwrap();
+        // Ensure canonical fields present and no legacy alias duplicates emitted
+        assert!(obj.contains_key("targetMaxBytes"));
+        assert!(!obj.contains_key("defaultAutoFitCapBytes"));
+        assert!(obj.contains_key("longStickerMode"));
+        assert!(!obj.contains_key("longStickerModeDefault"));
+        assert!(obj.contains_key("defaultCpuUsed"));
+        assert!(!obj.contains_key("cpuUsed"));
+        assert!(obj.contains_key("autoCheckUpdates"));
+        assert!(!obj.contains_key("checkUpdatesOnStartup"));
+        assert_eq!(obj.get("customOutputDir"), Some(&Value::Null));
+
+        // Round-trip deserialization MUST succeed cleanly
+        let parsed: AppSettings = serde_json::from_str(&json).unwrap();
+        assert_eq!(parsed.target_max_bytes, orig.target_max_bytes);
+        assert_eq!(parsed.custom_output_dir, None);
     }
 }

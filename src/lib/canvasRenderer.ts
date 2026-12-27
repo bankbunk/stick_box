@@ -12,7 +12,7 @@ import {
   type VideoLayer,
 } from '../types';
 
-export type VideoDrawSource = HTMLVideoElement | HTMLImageElement | null;
+export type VideoDrawSource = HTMLVideoElement | HTMLImageElement | HTMLCanvasElement | null;
 
 export interface LayerBounds {
   cx: number;
@@ -170,22 +170,33 @@ export function isLayerActiveAtTime(layer: Layer, clipTimeSec: number | null): b
   return clipTimeSec >= layer.startSec - eps && clipTimeSec <= layer.endSec + eps;
 }
 
-export function getClipTimeSec(state: ProjectPreviewInput): number {
+export function getClipTimeSec(
+  state: ProjectPreviewInput,
+  overridePlayheadSec?: number,
+): number {
+  const playhead =
+    overridePlayheadSec !== undefined && Number.isFinite(overridePlayheadSec)
+      ? overridePlayheadSec
+      : state.timeline.playheadSec;
   if (!state.activeVideoId) {
-    return clamp(state.timeline.playheadSec, 0, Math.max(0.05, state.timeline.durationSec));
+    return clamp(playhead, 0, Math.max(0.05, state.timeline.durationSec));
   }
   const speed = Math.max(0.05, state.timeline.speed || 1);
-  const rel = (state.timeline.playheadSec - state.timeline.inSec) / speed;
+  const rel = (playhead - state.timeline.inSec) / speed;
   return clamp(rel, 0, Math.max(0.05, state.timeline.durationSec));
 }
 
-function getSourceDimensions(source: VideoDrawSource): { w: number; h: number } | null {
+export function getSourceDimensions(source: VideoDrawSource): { w: number; h: number } | null {
   if (!source) return null;
   if (source instanceof HTMLVideoElement) {
     if (source.readyState < 2 || source.videoWidth <= 0 || source.videoHeight <= 0) {
       return null;
     }
     return { w: source.videoWidth, h: source.videoHeight };
+  }
+  if (source instanceof HTMLCanvasElement) {
+    if (source.width <= 0 || source.height <= 0) return null;
+    return { w: source.width, h: source.height };
   }
   if (!source.complete || source.naturalWidth <= 0 || source.naturalHeight <= 0) {
     return null;
@@ -528,6 +539,62 @@ export function hitTestOverlayLayers(
 }
 
 /**
+ * Hit-tests whether a canonical 512x512 point falls inside the visible VideoLayer
+ * (respecting rounded/circle mask, pan, zoom, and rotation).
+ */
+export function hitTestVideoLayer(
+  layer: VideoLayer,
+  canvasX: number,
+  canvasY: number,
+  sourceDims: { w: number; h: number } | null,
+): boolean {
+  if (!layer.visible || layer.opacity <= 0.001) return false;
+  if (canvasX < 0 || canvasX > CANVAS_SIZE || canvasY < 0 || canvasY > CANVAS_SIZE) {
+    return false;
+  }
+
+  // Respect sticker frame mask
+  if (layer.maskKind === 'circle') {
+    const dx = canvasX - CANVAS_SIZE / 2;
+    const dy = canvasY - CANVAS_SIZE / 2;
+    if (dx * dx + dy * dy > (CANVAS_SIZE / 2) * (CANVAS_SIZE / 2)) {
+      return false;
+    }
+  } else if (layer.maskKind === 'rounded') {
+    const r = clamp(layer.maskRadiusPx, 0, CANVAS_SIZE / 2);
+    if (r > 0) {
+      const rx = canvasX < r ? r - canvasX : canvasX > CANVAS_SIZE - r ? canvasX - (CANVAS_SIZE - r) : 0;
+      const ry = canvasY < r ? r - canvasY : canvasY > CANVAS_SIZE - r ? canvasY - (CANVAS_SIZE - r) : 0;
+      if (rx > 0 && ry > 0 && rx * rx + ry * ry > r * r) {
+        return false;
+      }
+    }
+  }
+
+  // If dimensions aren't decoded yet, treat the entire masked 512x512 frame as hittable
+  if (!sourceDims || sourceDims.w <= 0 || sourceDims.h <= 0) {
+    return true;
+  }
+
+  const baseScale = Math.max(CANVAS_SIZE / sourceDims.w, CANVAS_SIZE / sourceDims.h);
+  const zoom = Math.max(0.05, layer.zoom || 1);
+  const scaledW = sourceDims.w * baseScale * zoom;
+  const scaledH = sourceDims.h * baseScale * zoom;
+
+  const cx = CANVAS_SIZE / 2 + layer.panX;
+  const cy = CANVAS_SIZE / 2 + layer.panY;
+  const rad = (-layer.rotationDeg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = canvasX - cx;
+  const dy = canvasY - cy;
+  const lx = dx * cos - dy * sin;
+  const ly = dx * sin + dy * cos;
+
+  return Math.abs(lx) <= scaledW / 2 && Math.abs(ly) <= scaledH / 2;
+}
+
+/**
  * Renders the VideoLayer matching vp9_encoder.rs coordinate math 1:1.
  *   baseScale = max(512 / videoW, 512 / videoH)
  *   scaledW   = videoW * baseScale * zoom
@@ -762,8 +829,10 @@ export function drawShapeLayer(ctx: CanvasRenderingContext2D, layer: ShapeLayer)
   }
 
   if (layer.shape === 'arrow') {
-    const headLen = clamp(Math.min(w * 0.42, Math.max(h * 0.7, strokeW * 3.2)), 14, w * 0.65);
-    const headHalfH = Math.max(hh, strokeW * 1.8);
+    const headLen = clamp(Math.min(w * 0.42, Math.max(h * 0.7, strokeW * 2.4)), 14, w * 0.65);
+    const headStrokeW = layer.strokeEnabled && strokeW > 0 ? Math.max(2, strokeW * 0.55) : 0;
+    // Keep arrowhead strictly inside the layer's height gizmo bounds (L7.5)
+    const headHalfH = Math.max(4, hh - headStrokeW * 0.5);
     const shaftEnd = hw - headLen * 0.82;
 
     // Shaft
@@ -771,10 +840,11 @@ export function drawShapeLayer(ctx: CanvasRenderingContext2D, layer: ShapeLayer)
     ctx.moveTo(-hw, 0);
     ctx.lineTo(shaftEnd, 0);
     if (layer.strokeEnabled && strokeW > 0) {
+      ctx.lineWidth = Math.min(strokeW, Math.max(2, h * 0.55));
       ctx.stroke();
     } else {
       ctx.strokeStyle = layer.fillColor || '#D32F2F';
-      ctx.lineWidth = Math.max(6, strokeW);
+      ctx.lineWidth = Math.min(Math.max(6, strokeW), Math.max(2, h * 0.55));
       ctx.stroke();
     }
 
@@ -793,8 +863,8 @@ export function drawShapeLayer(ctx: CanvasRenderingContext2D, layer: ShapeLayer)
       ctx.fillStyle = layer.strokeColor || '#2D2D2D';
       ctx.fill();
     }
-    if (layer.strokeEnabled && strokeW > 0) {
-      ctx.lineWidth = Math.max(2, strokeW * 0.55);
+    if (headStrokeW > 0) {
+      ctx.lineWidth = headStrokeW;
       ctx.stroke();
     }
 
@@ -932,25 +1002,47 @@ export function drawImageLayer(
     return;
   }
 
-  // Optional soft drop shadow (rendered before clip so shadow isn't clipped away)
-  if (layer.shadowEnabled) {
-    ctx.save();
-    ctx.shadowColor = 'rgba(0, 0, 0, 0.42)';
-    ctx.shadowBlur = 12;
-    ctx.shadowOffsetX = 0;
-    ctx.shadowOffsetY = 4;
-    ctx.fillStyle = 'rgba(0, 0, 0, 0.01)';
-    if (layer.circleCrop) {
-      ctx.beginPath();
-      ctx.ellipse(0, 0, hw, hh, 0, 0, Math.PI * 2);
-      ctx.fill();
-    } else if (layer.cornerRadius > 0) {
-      drawRoundedRectPath(ctx, -hw, -hh, w, h, layer.cornerRadius);
-      ctx.fill();
-    } else {
-      ctx.fillRect(-hw, -hh, w, h);
+  const hasClip = layer.circleCrop || layer.cornerRadius > 0;
+
+  // H8: Real visible silhouette drop shadow (also respects circleCrop / cornerRadius via offscreen buffer)
+  if (layer.shadowEnabled && hasClip) {
+    const offW = Math.max(1, Math.ceil(w));
+    const offH = Math.max(1, Math.ceil(h));
+    const off = document.createElement('canvas');
+    off.width = offW;
+    off.height = offH;
+    const offCtx = off.getContext('2d');
+    if (offCtx) {
+      offCtx.save();
+      if (layer.circleCrop) {
+        offCtx.beginPath();
+        offCtx.ellipse(offW / 2, offH / 2, offW / 2, offH / 2, 0, 0, Math.PI * 2);
+        offCtx.closePath();
+        offCtx.clip();
+      } else {
+        drawRoundedRectPath(offCtx, 0, 0, offW, offH, layer.cornerRadius);
+        offCtx.clip();
+      }
+      if (layer.flipH || layer.flipV) {
+        offCtx.translate(offW / 2, offH / 2);
+        offCtx.scale(layer.flipH ? -1 : 1, layer.flipV ? -1 : 1);
+        offCtx.translate(-offW / 2, -offH / 2);
+      }
+      offCtx.imageSmoothingEnabled = true;
+      offCtx.imageSmoothingQuality = 'high';
+      offCtx.drawImage(img, 0, 0, offW, offH);
+      offCtx.restore();
+
+      ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+      ctx.shadowBlur = 12;
+      ctx.shadowOffsetX = 0;
+      ctx.shadowOffsetY = 4;
+      ctx.imageSmoothingEnabled = true;
+      ctx.imageSmoothingQuality = 'high';
+      ctx.drawImage(off, -hw, -hh, w, h);
+      ctx.restore();
+      return;
     }
-    ctx.restore();
   }
 
   if (layer.circleCrop) {
@@ -961,6 +1053,13 @@ export function drawImageLayer(
   } else if (layer.cornerRadius > 0) {
     drawRoundedRectPath(ctx, -hw, -hh, w, h, layer.cornerRadius);
     ctx.clip();
+  }
+
+  if (layer.shadowEnabled && !hasClip) {
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.45)';
+    ctx.shadowBlur = 12;
+    ctx.shadowOffsetX = 0;
+    ctx.shadowOffsetY = 4;
   }
 
   if (layer.flipH || layer.flipV) {
@@ -1042,8 +1141,10 @@ function canvasToRawPngBase64(canvas: HTMLCanvasElement): string {
 
 /**
  * Renders visible non-video layers into minimal 512x512 RGBA PNGs for FFmpeg compositing.
- * Groups contiguous z-order runs sharing identical (startSec, endSec) spans so:
- *  - When all overlays span [0, durationSec], produces exactly 1 PNG.
+ * Groups contiguous z-order runs sharing identical (startSec, endSec, behindVideo) spans so:
+ *  - When all overlays sit above video and span [0, durationSec], produces exactly 1 PNG.
+ *  - Layers placed below the visible VideoLayer emit `behindVideo: true` (C6) so FFmpeg
+ *    composites `[bg] -> underlays -> [vid_ready] -> overlays` matching live preview 1:1!
  *  - When overlays have staggered In/Out timing, preserves exact bottom-to-top z-order!
  *  - Works identically for pure-transparent video-less stickers.
  */
@@ -1053,32 +1154,53 @@ export async function renderTimedOverlayPngs(
   imageCache: ImageCache,
 ): Promise<ExportOverlaySpec[]> {
   const safeDur = Math.max(0.1, durationSec);
-  const visibleOverlays = layers.filter((l) => l.type !== 'video' && l.visible);
+  const videoIndex = layers.findIndex((l) => l.type === 'video' && l.visible);
+
+  interface TaggedOverlay {
+    layer: Layer;
+    behindVideo: boolean;
+  }
+
+  const visibleOverlays: TaggedOverlay[] = [];
+  for (let i = 0; i < layers.length; i++) {
+    const layer = layers[i];
+    if (layer.type !== 'video' && layer.visible) {
+      visibleOverlays.push({
+        layer,
+        behindVideo: videoIndex >= 0 && i < videoIndex,
+      });
+    }
+  }
   if (visibleOverlays.length === 0) return [];
 
-  await preloadLayerImages(visibleOverlays, imageCache);
+  await preloadLayerImages(
+    visibleOverlays.map((o) => o.layer),
+    imageCache,
+  );
 
   interface OverlayRun {
     startSec: number;
     endSec: number;
+    behindVideo: boolean;
     layers: Layer[];
   }
 
   const runs: OverlayRun[] = [];
-  for (const layer of visibleOverlays) {
-    const startSec = Number(clamp(layer.startSec, 0, safeDur).toFixed(3));
-    const endSec = Number(clamp(layer.endSec, startSec, safeDur).toFixed(3));
+  for (const item of visibleOverlays) {
+    const startSec = Number(clamp(item.layer.startSec, 0, safeDur).toFixed(3));
+    const endSec = Number(clamp(item.layer.endSec, startSec, safeDur).toFixed(3));
     if (endSec - startSec < 0.005) continue;
 
     const prev = runs[runs.length - 1];
     if (
       prev &&
+      prev.behindVideo === item.behindVideo &&
       Math.abs(prev.startSec - startSec) < 0.002 &&
       Math.abs(prev.endSec - endSec) < 0.002
     ) {
-      prev.layers.push(layer);
+      prev.layers.push(item.layer);
     } else {
-      runs.push({ startSec, endSec, layers: [layer] });
+      runs.push({ startSec, endSec, behindVideo: item.behindVideo, layers: [item.layer] });
     }
   }
 
@@ -1114,6 +1236,7 @@ export async function renderTimedOverlayPngs(
       pngBase64: canvasToRawPngBase64(offscreen),
       startSec: run.startSec,
       endSec: run.endSec,
+      behindVideo: run.behindVideo,
     });
   }
 

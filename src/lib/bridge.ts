@@ -119,18 +119,50 @@ function makeMockThumbDataUrl(label: string, accent = '#D32F2F'): string {
   return `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
 }
 
+export function sanitizeAppSettings(raw?: Partial<AppSettings> | null): AppSettings {
+  const s = raw ?? {};
+  const customDir =
+    typeof s.customOutputDir === 'string' && s.customOutputDir.trim().length > 0
+      ? s.customOutputDir.trim()
+      : null;
+  return {
+    exportDestination: s.exportDestination ?? DEFAULT_APP_SETTINGS.exportDestination,
+    customOutputDir: customDir,
+    ...(typeof s.filenameSuffix === 'string' ? { filenameSuffix: s.filenameSuffix } : {}),
+    maxProxyCacheMb: s.maxProxyCacheMb ?? DEFAULT_APP_SETTINGS.maxProxyCacheMb,
+    maxProxyAgeDays: s.maxProxyAgeDays ?? DEFAULT_APP_SETTINGS.maxProxyAgeDays,
+    targetMaxBytes: s.targetMaxBytes ?? DEFAULT_APP_SETTINGS.targetMaxBytes,
+    sweetSpotMinBytes: s.sweetSpotMinBytes ?? DEFAULT_APP_SETTINGS.sweetSpotMinBytes,
+    longStickerMode: s.longStickerMode ?? DEFAULT_APP_SETTINGS.longStickerMode,
+    patchDurationMs: s.patchDurationMs ?? DEFAULT_APP_SETTINGS.patchDurationMs,
+    defaultCpuUsed: s.defaultCpuUsed ?? DEFAULT_APP_SETTINGS.defaultCpuUsed,
+    scalingAlgo: s.scalingAlgo ?? DEFAULT_APP_SETTINGS.scalingAlgo,
+    lastFontFamily: s.lastFontFamily ?? DEFAULT_APP_SETTINGS.lastFontFamily,
+    lastFontWeight: s.lastFontWeight ?? DEFAULT_APP_SETTINGS.lastFontWeight,
+    lastFontSize: s.lastFontSize ?? DEFAULT_APP_SETTINGS.lastFontSize,
+    lastTextColor: s.lastTextColor ?? DEFAULT_APP_SETTINGS.lastTextColor,
+    autoCheckUpdates: s.autoCheckUpdates ?? DEFAULT_APP_SETTINGS.autoCheckUpdates,
+  };
+}
+
 export const bridge = {
   async getBootstrap(): Promise<BootstrapPayload> {
     if (!isTauriRuntime()) return structuredClone(makeMockBootstrap());
-    return invoke<BootstrapPayload>('get_bootstrap');
+    const boot = await invoke<BootstrapPayload>('get_bootstrap');
+    return {
+      ...boot,
+      settings: sanitizeAppSettings(boot.settings),
+    };
   },
 
   async updateSettings(settings: AppSettings): Promise<AppSettings> {
+    const clean = sanitizeAppSettings(settings);
     if (!isTauriRuntime()) {
-      mockSettings = { ...settings };
+      mockSettings = { ...clean };
       return { ...mockSettings };
     }
-    return invoke<AppSettings>('update_settings', { settings });
+    const saved = await invoke<AppSettings>('update_settings', { settings: clean });
+    return sanitizeAppSettings(saved);
   },
 
   async resetSettings(): Promise<AppSettings> {
@@ -138,7 +170,8 @@ export const bridge = {
       mockSettings = { ...DEFAULT_APP_SETTINGS };
       return { ...mockSettings };
     }
-    return invoke<AppSettings>('reset_settings');
+    const saved = await invoke<AppSettings>('reset_settings');
+    return sanitizeAppSettings(saved);
   },
 
   async importMedia(paths: string[]): Promise<MediaAsset[]> {
@@ -542,5 +575,8 @@ export const bridge = {
     minimize: () => (isTauriRuntime() ? getCurrentWindow().minimize() : Promise.resolve()),
     toggleMaximize: () => (isTauriRuntime() ? getCurrentWindow().toggleMaximize() : Promise.resolve()),
     close: () => (isTauriRuntime() ? getCurrentWindow().close() : Promise.resolve()),
+    isMaximized: () => (isTauriRuntime() ? getCurrentWindow().isMaximized() : Promise.resolve(false)),
+    onResized: (cb: () => void): Promise<UnlistenFn> =>
+      isTauriRuntime() ? getCurrentWindow().onResized(() => cb()) : Promise.resolve(() => {}),
   },
 };
