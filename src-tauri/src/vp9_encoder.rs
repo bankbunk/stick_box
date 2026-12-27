@@ -600,7 +600,7 @@ pub fn build_filter_complex_multi(
 
         // Wave 7: When `local_space_mask` is true (`zoom < 1.0` PiP), apply the `(sw, sh)` multiplied alpha mask
         // BEFORE `rotate` / `pad` / `crop` so the circular/rounded PiP mask moves, pans, and rotates WITH the PiP!
-        let post_source_lbl = if let (Some(m_idx), true) = (m_inp, pv.local_space_mask) {
+        let (mut vchain, mut need_comma) = if let (Some(m_idx), true) = (m_inp, pv.local_space_mask) {
             let local_in = format!("vid_loc_{k}");
             let local_out = format!("vid_loc_m_{k}");
             pre_chain.push_str(&format!("[{local_in}]"));
@@ -612,16 +612,10 @@ pub fn build_filter_complex_multi(
                  [va_{k}][vm_{k}]blend=all_mode=multiply:shortest=1[va_mul_{k}];\
                  [vrgb_{k}][va_mul_{k}]alphamerge[{local_out}]"
             ));
-            Some(local_out)
+            (format!("[{local_out}]"), false)
         } else {
-            None
+            (pre_chain, true)
         };
-
-        let mut vchain = match post_source_lbl {
-            Some(ref lbl) => format!("[{lbl}]"),
-            None => pre_chain,
-        };
-        let mut need_comma = post_source_lbl.is_none();
 
         let has_rot = v.rotation_deg.abs() > 0.01;
         if has_rot {
