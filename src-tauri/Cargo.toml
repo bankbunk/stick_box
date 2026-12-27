@@ -1,6 +1,6 @@
 [package]
 name = "stick-box"
-version = "0.1.0"
+version = "0.1.1"
 description = "Stick Box — Portable Telegram Video Sticker Studio powered by Tauri v2, Rust, and FFmpeg"
 authors = ["bankbunk"]
 edition = "2021"

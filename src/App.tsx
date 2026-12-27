@@ -245,6 +245,7 @@ function StudioWorkspace() {
   const toastRef = useRef<HTMLDivElement>(null);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const dockPrefsRef = useRef<CachedDockWidths>(readCachedDockWidths());
   const effectiveDocks = clampDockWidthsForViewport(leftDockW, rightDockW, viewportW);
   const dockSizesRef = useRef({ left: effectiveDocks.left, right: effectiveDocks.right });
   dockSizesRef.current = { left: effectiveDocks.left, right: effectiveDocks.right };
@@ -252,24 +253,37 @@ function StudioWorkspace() {
   // Hydrate persisted dock widths once bootstrap settings load (avoids frame-1 flash)
   useEffect(() => {
     if (!system) return;
-    if (typeof settings.leftDockWidth === 'number') {
-      setLeftDockW(clamp(settings.leftDockWidth, LEFT_DOCK_MIN, LEFT_DOCK_MAX));
-    } else {
-      setLeftDockW(272);
-    }
-    if (typeof settings.rightDockWidth === 'number') {
-      setRightDockW(clamp(settings.rightDockWidth, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX));
-    } else {
-      setRightDockW(computeSmartRightDockWidth(window.innerWidth));
-    }
-    writeCachedDockWidths(settings.leftDockWidth, settings.rightDockWidth);
+    const nextLeft =
+      typeof settings.leftDockWidth === 'number'
+        ? Math.round(clamp(settings.leftDockWidth, LEFT_DOCK_MIN, LEFT_DOCK_MAX))
+        : null;
+    const nextRight =
+      typeof settings.rightDockWidth === 'number'
+        ? Math.round(clamp(settings.rightDockWidth, RIGHT_DOCK_MIN, RIGHT_DOCK_MAX))
+        : null;
+    dockPrefsRef.current = { leftDockWidth: nextLeft, rightDockWidth: nextRight };
+    setLeftDockW(nextLeft ?? 272);
+    setRightDockW(nextRight ?? computeSmartRightDockWidth(window.innerWidth));
+    writeCachedDockWidths(nextLeft, nextRight);
   }, [system, settings.leftDockWidth, settings.rightDockWidth]);
 
-  // Track viewport width to clamp rendered docks without clobbering saved preferences
+  // Flush latest dock widths synchronously on page unload so fast closes never lose them
+  useEffect(() => {
+    const flushDockPrefs = () => {
+      writeCachedDockWidths(
+        dockPrefsRef.current.leftDockWidth,
+        dockPrefsRef.current.rightDockWidth,
+      );
+    };
+    window.addEventListener('beforeunload', flushDockPrefs);
+    return () => window.removeEventListener('beforeunload', flushDockPrefs);
+  }, []);
+
+  // Track viewport width to clamp rendered docks without clobbering saved/cached preferences
   useEffect(() => {
     const onResize = () => {
       setViewportW(window.innerWidth);
-      if (settingsRef.current.rightDockWidth == null) {
+      if (dockPrefsRef.current.rightDockWidth == null && settingsRef.current.rightDockWidth == null) {
         setRightDockW(computeSmartRightDockWidth(window.innerWidth));
       }
     };
@@ -295,6 +309,7 @@ function StudioWorkspace() {
           );
           const next = Math.round(clamp(startLeft + dx, LEFT_DOCK_MIN, maxLeft));
           setLeftDockW(next);
+          dockPrefsRef.current = { ...dockPrefsRef.current, leftDockWidth: next };
         } else {
           const maxRight = Math.max(
             RIGHT_DOCK_MIN,
@@ -302,6 +317,7 @@ function StudioWorkspace() {
           );
           const next = Math.round(clamp(startRight - dx, RIGHT_DOCK_MIN, maxRight));
           setRightDockW(next);
+          dockPrefsRef.current = { ...dockPrefsRef.current, rightDockWidth: next };
         }
       };
 
@@ -312,11 +328,14 @@ function StudioWorkspace() {
         document.body.style.cursor = '';
         setResizingSide(null);
         const cur = settingsRef.current;
-        writeCachedDockWidths(dockSizesRef.current.left, dockSizesRef.current.right);
+        const savedLeft = dockSizesRef.current.left;
+        const savedRight = dockSizesRef.current.right;
+        dockPrefsRef.current = { leftDockWidth: savedLeft, rightDockWidth: savedRight };
+        writeCachedDockWidths(savedLeft, savedRight);
         void saveSettings({
           ...cur,
-          leftDockWidth: dockSizesRef.current.left,
-          rightDockWidth: dockSizesRef.current.right,
+          leftDockWidth: savedLeft,
+          rightDockWidth: savedRight,
         });
       };
 
@@ -332,11 +351,13 @@ function StudioWorkspace() {
       const cur = settingsRef.current;
       if (side === 'left') {
         setLeftDockW(272);
-        writeCachedDockWidths(null, cur.rightDockWidth);
+        dockPrefsRef.current = { ...dockPrefsRef.current, leftDockWidth: null };
+        writeCachedDockWidths(null, dockPrefsRef.current.rightDockWidth);
         void saveSettings({ ...cur, leftDockWidth: null });
       } else {
         setRightDockW(computeSmartRightDockWidth(window.innerWidth));
-        writeCachedDockWidths(cur.leftDockWidth, null);
+        dockPrefsRef.current = { ...dockPrefsRef.current, rightDockWidth: null };
+        writeCachedDockWidths(dockPrefsRef.current.leftDockWidth, null);
         void saveSettings({ ...cur, rightDockWidth: null });
       }
     },

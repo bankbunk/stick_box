@@ -104,7 +104,7 @@ export function TitleBar({
             onClick={() => onOpenSettings('updates')}
             title="Updates & System"
           >
-            v{system?.appVersion ?? '0.1.0'}
+            v{system?.appVersion ?? '0.1.1'}
           </button>
         </div>
 

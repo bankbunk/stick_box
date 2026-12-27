@@ -170,10 +170,14 @@ export async function preloadLayerImages(
 export function isLayerActiveAtTime(
   layer: Layer,
   clipTimeSec: number | null,
+  hasMultipleVideos = false,
 ): boolean {
   if (!layer.visible) return false;
   if (clipTimeSec === null) return true;
-  const eps = 1e-4;
+  // In single-video mode, always keep the sole VideoLayer visible while scrubbing anywhere
+  // across the full source video (e.g. picking Start/End Frame or dragging trim handles).
+  if (layer.type === 'video' && !hasMultipleVideos) return true;
+  const eps = 1e-3;
   return clipTimeSec >= layer.startSec - eps && clipTimeSec <= layer.endSec + eps;
 }
 
@@ -1191,9 +1195,10 @@ export function renderCompositeFrame(
     ctx.restore();
   }
 
+  const hasMultipleVideos = isMultiVideoLayers(opts.layers);
   for (const layer of opts.layers) {
     if (opts.hiddenLayerId && layer.id === opts.hiddenLayerId) continue;
-    if (!isLayerActiveAtTime(layer, opts.clipTimeSec)) continue;
+    if (!isLayerActiveAtTime(layer, opts.clipTimeSec, hasMultipleVideos)) continue;
 
     if (layer.type === 'video') {
       if (opts.renderVideo !== false) {

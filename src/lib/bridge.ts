@@ -90,7 +90,7 @@ const MOCK_FONTS: SystemFontInfo[] = [
 function makeMockBootstrap(): BootstrapPayload {
   return {
     system: {
-      appVersion: '0.1.0',
+      appVersion: '0.1.1',
       portableMode: true,
       dataDir: 'D:\\StickBox',
       exeDir: 'D:\\StickBox',
@@ -486,8 +486,8 @@ export const bridge = {
   async checkAppUpdate(): Promise<UpdateInfo> {
     if (!isTauriRuntime()) {
       return {
-        currentVersion: '0.1.0',
-        latestVersion: '0.1.0',
+        currentVersion: '0.1.1',
+        latestVersion: '0.1.1',
         updateAvailable: false,
         releaseUrl: 'https://github.com/bankbunk/stick_box/releases',
         releaseNotes: 'You are running the latest version of Stick Box.',

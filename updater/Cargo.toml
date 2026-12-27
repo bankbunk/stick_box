@@ -1,6 +1,6 @@
 [package]
 name = "stick-box-updater"
-version = "0.1.0"
+version = "0.1.1"
 description = "Standalone in-place updater for Stick Box"
 authors = ["bankbunk"]
 edition = "2021"

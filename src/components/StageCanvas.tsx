@@ -1479,11 +1479,12 @@ export function StageCanvas() {
       // Helper: hit-test ALL active visible VideoLayers in reverse z-order (PiP top video beats background video!)
       const findHitVideoLayer = (ignorePoint = false): VideoLayer | null => {
         const clipTime = getClipTimeSec(st);
+        const hasMultipleVideos = isMultiVideoLayers(st.layers);
         const sourcesMap = getVideoSourcesMap();
 
         for (let i = st.layers.length - 1; i >= 0; i--) {
           const l = st.layers[i];
-          if (l.type !== 'video' || !isLayerActiveAtTime(l, clipTime)) continue;
+          if (l.type !== 'video' || !isLayerActiveAtTime(l, clipTime, hasMultipleVideos)) continue;
           if (ignorePoint) return l;
 
           const drawSrc =

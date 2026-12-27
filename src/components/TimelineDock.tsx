@@ -1148,28 +1148,31 @@ export function TimelineDock() {
       if (mode === 'move') {
         const span = origDur * speed;
         const maxIn = Math.max(0, totalSec - Math.min(span, totalSec));
-        const nextIn = clamp(origIn + deltaSec, 0, maxIn);
-        setTimeline({ inSec: Number(nextIn.toFixed(3)), playheadSec: Number(nextIn.toFixed(3)) }, false);
+        const nextIn = Number(clamp(origIn + deltaSec, 0, maxIn).toFixed(3));
+        setTimeline({ inSec: nextIn }, false);
+        seekPlayhead(nextIn, true);
       } else if (mode === 'right') {
         const minOut = Math.min(totalSec, origIn + 0.5 * speed);
-        const nextOut = clamp(origOut + deltaSec, minOut, totalSec);
+        const rawOut = clamp(origOut + deltaSec, minOut, totalSec);
         const maxPlayableDur = Math.max(0.5, (totalSec - origIn) / speed);
         const upperDur = Math.min(maxStickerDur, maxPlayableDur);
-        const nextDur = clamp((nextOut - origIn) / speed, 0.5, Math.max(0.5, upperDur));
+        const nextDur = clamp((rawOut - origIn) / speed, 0.5, Math.max(0.5, upperDur));
+        const effectiveOut = Number(clamp(origIn + nextDur * speed, 0, totalSec).toFixed(3));
         setDurationSec(nextDur, false);
         syncLayersForDuration(nextDur);
-        setTimeline({ playheadSec: clamp(origIn + nextDur * speed, 0, totalSec) }, false);
+        seekPlayhead(effectiveOut, true);
       } else if (mode === 'left') {
         const rawMinIn = Math.max(0, origOut - maxStickerDur * speed);
         const rawMaxIn = Math.max(0, origOut - 0.5 * speed);
         const safeMinIn = Math.min(rawMinIn, rawMaxIn);
-        const nextIn = clamp(origIn + deltaSec, safeMinIn, rawMaxIn);
+        const nextIn = Number(clamp(origIn + deltaSec, safeMinIn, rawMaxIn).toFixed(3));
         const maxPlayableDur = Math.max(0.5, (totalSec - nextIn) / speed);
         const upperDur = Math.min(maxStickerDur, maxPlayableDur);
         const nextDur = clamp((origOut - nextIn) / speed, 0.5, Math.max(0.5, upperDur));
-        setTimeline({ inSec: Number(nextIn.toFixed(3)), playheadSec: Number(nextIn.toFixed(3)) }, false);
+        setTimeline({ inSec: nextIn }, false);
         setDurationSec(nextDur, false);
         syncLayersForDuration(nextDur);
+        seekPlayhead(nextIn, true);
       }
     };
 
@@ -1659,7 +1662,10 @@ export function TimelineDock() {
                 onChange={(frame) => {
                   const targetOutSec = clamp(frame / fps, inSec + 0.5 * timeline.speed, totalSec);
                   const nextDur = clamp((targetOutSec - inSec) / timeline.speed, 0.5, maxStickerDur);
+                  const effectiveOutSec = Number(clamp(inSec + nextDur * timeline.speed, 0, totalSec).toFixed(3));
                   setDurationSec(nextDur, true);
+                  // Immediately preview the exact picked end frame on canvas
+                  seekPlayhead(effectiveOutSec, true);
                 }}
               />
             </div>
