@@ -1651,14 +1651,14 @@ mod tests {
             0x1A, 0x45, 0xDF, 0xA3, 0x84, 0x42, 0x86, 0x81, 0x01,
             // Segment (ID=0x18538067, unknown size = 0x01FFFFFFFFFFFFFF)
             0x18, 0x53, 0x80, 0x67, 0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
-            // SeekHead (ID=0x114D9B74, size=13) containing SeekID = 0x15 0x49 0xA9 0x66 (Info!)
-            0x11, 0x4D, 0x9B, 0x74, 0x8D,
-            0x4D, 0xBB, 0x8B,
+            // SeekHead (ID=0x114D9B74, size=14 = 0x8E) containing SeekID = 0x15 0x49 0xA9 0x66 (Info!)
+            0x11, 0x4D, 0x9B, 0x74, 0x8E,
+            0x4D, 0xBB, 0x8B, // Seek entry (11 bytes payload)
             0x53, 0xAB, 0x84, 0x15, 0x49, 0xA9, 0x66, // SeekID = Info (TRAP for naive search!)
             0x53, 0xAC, 0x81, 0x20, // SeekPosition
             // Void (ID=0xEC, size=2)
             0xEC, 0x82, 0x00, 0x00,
-            // REAL Segment Info (ID=0x1549A966, size=18)
+            // REAL Segment Info (ID=0x1549A966, size=18 = 0x92)
             0x15, 0x49, 0xA9, 0x66, 0x92,
             // TimecodeScale = 1_000_000 ns (0x0F4240)
             0x2A, 0xD7, 0xB1, 0x83, 0x0F, 0x42, 0x40,
@@ -1666,13 +1666,13 @@ mod tests {
             0x44, 0x89, 0x88,
             0x40, 0xC3, 0x88, 0x00, 0x00, 0x00, 0x00, 0x00,
         ];
-        let seekhead_snapshot = buf[21..39].to_vec();
+        let seekhead_snapshot = buf[21..40].to_vec();
         let dur_start = buf.len() - 8;
 
         let patched = patch_webm_duration_bytes(&mut buf, 420.69).unwrap();
         assert!((patched - 420.69).abs() < 1e-6);
         // SeekHead must be completely untouched!
-        assert_eq!(&buf[21..39], seekhead_snapshot.as_slice());
+        assert_eq!(&buf[21..40], seekhead_snapshot.as_slice());
         // Real Duration inside Segment Info must be patched!
         let dur_bytes: [u8; 8] = buf[dur_start..dur_start + 8].try_into().unwrap();
         assert!((f64::from_be_bytes(dur_bytes) - 420.69).abs() < 1e-9);
