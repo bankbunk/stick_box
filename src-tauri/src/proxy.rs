@@ -409,6 +409,7 @@ pub async fn prepare_video_playback(
     let src_url = asset.src_url.clone();
     let aid_bg = asset_id.clone();
     let app_bg = app.clone();
+    let warm_proxy_url_bg = warm_proxy_url.clone();
 
     // Update cached proxy_url in AppState via AppHandle::state when finished
     tokio::spawn(async move {
@@ -442,7 +443,7 @@ pub async fn prepare_video_playback(
                         asset_id: aid_bg.clone(),
                         stage: "filmstrip".to_string(),
                         pct: 10.0,
-                        proxy_url: warm_proxy_url.clone(),
+                        proxy_url: warm_proxy_url_bg.clone(),
                         filmstrip: Some(info),
                         error: None,
                     },
